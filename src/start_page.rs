@@ -731,10 +731,10 @@ impl Editor {
     fn start_template_dialog(&mut self, purpose: crate::file_dialog::Purpose) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            use crate::file_dialog::{Kind as DKind, Purpose};
+            use crate::file_dialog::{Kind as DKind, Purpose, Request};
             let d = match purpose {
-                Purpose::TemplateThumb(_) => rfd::AsyncFileDialog::new().add_filter("Image", &["png", "jpg", "jpeg"]),
-                _ => rfd::AsyncFileDialog::new().add_filter("Roblox place", &["rbxl", "rbxlx"]),
+                Purpose::TemplateThumb(_) => Request::new().add_filter("Image", &["png", "jpg", "jpeg"]),
+                _ => Request::new().add_filter("Roblox place", &["rbxl", "rbxlx"]),
             };
             let d = match self.ui.recent.iter().find(|p| p.is_file()).and_then(|p| p.parent()) {
                 Some(dir) => d.set_directory(dir),
