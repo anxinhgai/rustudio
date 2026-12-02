@@ -205,8 +205,11 @@ fn private_secret_file(user: &str) -> PathBuf {
 }
 
 fn private_secret_load(user: &str) -> Option<Cookie> {
-    let path = private_secret_file(user);
-    let meta = std::fs::metadata(&path).ok()?;
+    private_secret_load_at(&private_secret_file(user))
+}
+
+fn private_secret_load_at(path: &std::path::Path) -> Option<Cookie> {
+    let meta = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -219,8 +222,11 @@ fn private_secret_load(user: &str) -> Option<Cookie> {
 }
 
 fn private_secret_store(user: &str, c: &Cookie) -> Result<()> {
+    private_secret_store_at(&private_secret_file(user), c)
+}
+
+fn private_secret_store_at(path: &std::path::Path, c: &Cookie) -> Result<()> {
     use std::io::Write;
-    let path = private_secret_file(user);
     let dir = path.parent().ok_or_else(|| Error::new("the private session folder has no parent"))?;
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -251,8 +257,11 @@ fn private_secret_store(user: &str, c: &Cookie) -> Result<()> {
 }
 
 fn private_secret_clear(user: &str) {
-    let path = private_secret_file(user);
-    let _ = std::fs::remove_file(&path);
+    private_secret_clear_at(&private_secret_file(user));
+}
+
+fn private_secret_clear_at(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(path.with_extension("secret.tmp"));
 }
 
@@ -1326,6 +1335,36 @@ mod tests {
         crate::store::load(user)
             .unwrap()
             .map(|v| String::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn private_session_file_round_trips_and_stays_owner_only() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("rustudio-private-session-{}-{unique}", std::process::id()));
+        let path = root.join("sessions").join("roblox-cookie.secret");
+        private_secret_store_at(&path, &Cookie::new("first-test-value").unwrap()).unwrap();
+        assert_eq!(private_secret_load_at(&path).unwrap().0, "first-test-value");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        private_secret_store_at(&path, &Cookie::new("rotated-test-value").unwrap()).unwrap();
+        assert_eq!(private_secret_load_at(&path).unwrap().0, "rotated-test-value");
+        assert!(!path.with_extension("secret.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(private_secret_load_at(&path).is_none());
+        }
+        private_secret_clear_at(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
