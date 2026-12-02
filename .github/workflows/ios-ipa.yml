@@ -167,7 +167,10 @@ jobs:
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$ipa" --clobber
-            gh release edit "$tag" --notes "$notes"
+            gh release edit "$tag" \
+              --target "$GITHUB_SHA" \
+              --title "RusTudio $version iOS arm64" \
+              --notes "$notes"
           else
             gh release create "$tag" "$ipa" \
               --target "$GITHUB_SHA" \
@@ -175,3 +178,22 @@ jobs:
               --notes "$notes" \
               --prerelease
           fi
+
+          # Editing a release's target does not move an existing tag. Keep
+          # both on the commit whose IPA was just verified and published.
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$tag" \
+            -f sha="$GITHUB_SHA" -F force=true >/dev/null
+
+          # A rolling prerelease has one current IPA, not an accumulating
+          # list of every version ever built on this branch.
+          current=$(basename "$ipa")
+          gh release view "$tag" --json assets --jq '.assets[].name' |
+            while IFS= read -r asset; do
+              case "$asset" in
+                RusTudio-*-ios.ipa)
+                  if [[ "$asset" != "$current" ]]; then
+                    gh release delete-asset "$tag" "$asset" --yes
+                  fi
+                  ;;
+              esac
+            done
