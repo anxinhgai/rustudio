@@ -858,7 +858,7 @@ impl World {
             close_callbacks: Vec::new(),
             closing: false,
             close_threads: Vec::new(),
-            teleport_arrival: None,
+            teleport_arrival: crate::play_teleport::arrival(),
             character_set: Vec::new(),
             keys_down: HashSet::new(),
             core_gui_off: HashSet::new(),

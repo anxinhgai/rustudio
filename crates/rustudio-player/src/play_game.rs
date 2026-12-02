@@ -665,7 +665,8 @@ impl Game {
                 }
             }
         }
-        if let Some(msg) = pc::take_kick() {
+        let kick = self.with_side(Side::Client, |rt, _, _| pc::take_kick(&rt.lua)).flatten();
+        if let Some(msg) = kick {
             if let Some(s) = self.play.as_mut() {
                 if s.game.kicked.is_none() {
                     s.game.kicked = Some(msg.clone());
