@@ -43,7 +43,7 @@ jobs:
     # A green package step alone is not a validated build: don't publish an
     # IPA while account tests or the desktop workspace check are failing.
     needs: check
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 180
 
     steps:
@@ -160,7 +160,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           tag="ios-$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')"
           checksum=$(shasum -a 256 "$ipa" | awk '{ print $1 }')
-          notes="Verified macOS arm64 build; ad-hoc signed for TrollStore/roothide."$'\n\n'
+          notes="Verified iOS arm64 build on macOS; ad-hoc signed for TrollStore/roothide."$'\n\n'
           notes+="Commit: $GITHUB_SHA"$'\n'
           notes+="SHA-256: $checksum"$'\n'
           notes+="Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
