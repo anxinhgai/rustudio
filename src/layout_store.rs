@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use egui_dock::DockState;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ pub enum SavedTab {
     Explorer,
     Properties,
     Output,
+    Drafts,
     AvatarSettings,
     TerrainEditor,
     AnimationEditor,
@@ -56,6 +57,7 @@ impl SavedTab {
             Tab::Explorer => SavedTab::Explorer,
             Tab::Properties => SavedTab::Properties,
             Tab::Output => SavedTab::Output,
+            Tab::Drafts => SavedTab::Drafts,
             Tab::AvatarSettings => SavedTab::AvatarSettings,
             Tab::TerrainEditor => SavedTab::TerrainEditor,
             Tab::Toolbox => SavedTab::Toolbox,
@@ -75,6 +77,7 @@ impl SavedTab {
             SavedTab::Explorer => Tab::Explorer,
             SavedTab::Properties => Tab::Properties,
             SavedTab::Output => Tab::Output,
+            SavedTab::Drafts => Tab::Drafts,
             SavedTab::AvatarSettings => Tab::AvatarSettings,
             SavedTab::TerrainEditor => Tab::TerrainEditor,
             SavedTab::AnimationEditor => return None,
@@ -173,7 +176,6 @@ impl Harness {
             && self.run.input.actions.is_empty()
             && self.run.shots.is_empty()
             && !self.run.start_play
-            && self.open_roblox.is_none()
             && self.roblox_picker.is_none()
             && !self.roblox_settings
             && self.run.result.is_none()
@@ -209,6 +211,11 @@ pub fn enabled(h: &Harness) -> bool {
 }
 
 pub fn load() -> Option<Layout> {
+    #[cfg(target_arch = "wasm32")]
+    let text = web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|s| s.get_item("rustudio_layout_v1").ok().flatten())?;
+    #[cfg(not(target_arch = "wasm32"))]
     let text = std::fs::read_to_string(path()).ok()?;
     match serde_json::from_str::<Layout>(&text) {
         Ok(l) if l.version == VERSION => Some(l),
@@ -366,7 +373,7 @@ impl Saver {
     pub fn new(loaded: Option<&Layout>) -> Self {
         Saver {
             last: loaded.and_then(|l| serde_json::to_string_pretty(l).ok()),
-            written: Instant::now() - SAVE_EVERY,
+            written: Instant::now().checked_sub(SAVE_EVERY).unwrap_or_else(Instant::now),
             normal: loaded.and_then(|l| l.window),
         }
     }
@@ -375,13 +382,13 @@ impl Saver {
     /// that has to wait asks for a frame then (egui only redraws on input).
     pub fn tick(&mut self, ctx: &egui::Context, dock: &DockState<Tab>, panels: &Panels, ed: &Editor) {
         self.track_window(ctx);
-        let text = self.text(dock, panels, ed);
-        if self.last.as_deref() == Some(text.as_str()) {
-            return;
-        }
         let since = self.written.elapsed();
         if since < SAVE_EVERY {
-            ctx.request_repaint_after(SAVE_EVERY - since);
+            return;
+        }
+        let text = self.text(dock, panels, ed);
+        if self.last.as_deref() == Some(text.as_str()) {
+            self.written = Instant::now();
             return;
         }
         self.write(text);
@@ -463,13 +470,25 @@ impl Saver {
 
     fn write(&mut self, text: String) {
         self.written = Instant::now();
-        let p = path();
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        #[cfg(target_arch = "wasm32")]
+        {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+                if storage.set_item("rustudio_layout_v1", &text).is_ok() {
+                    self.last = Some(text);
+                }
+            }
+            return;
         }
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            self.last = Some(text);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let p = path();
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+                self.last = Some(text);
+            }
         }
     }
 }
@@ -569,5 +588,66 @@ mod tests {
         let saved: Layout = serde_json::from_str(r#"{"version":1,"wrap_text":false,"show_core_gui":false}"#).unwrap();
         assert_eq!(saved.wrap_text, Some(false));
         assert_eq!(saved.show_core_gui, Some(false));
+    }
+
+    #[test]
+    fn saved_dock_clamps_active_when_script_tab_dropped() {
+        let mut dock = default_dock();
+        let script_tab = Tab::Script(rbx_dom_weak::types::Ref::new());
+        let vp_loc = dock.find_tab(&Tab::Viewport).expect("viewport");
+        dock.set_focused_node_and_surface(vp_loc.node_path());
+        dock.push_to_focused_leaf(script_tab);
+        let script_loc = dock.find_tab(&script_tab).expect("script tab");
+        let _ = dock.set_active_tab(script_loc);
+
+        // Saving drops Tab::Script(_), leaving only Tab::Viewport: active must clamp to 0.
+        let saved = saved_dock(&dock);
+        let restored = Layout {
+            version: VERSION,
+            dock: Some(saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("restored dock");
+        let vp = restored.find_tab(&Tab::Viewport).expect("viewport");
+        match &restored[vp.surface][vp.node] {
+            egui_dock::Node::Leaf(leaf) => {
+                assert_eq!(leaf.tabs, vec![Tab::Viewport]);
+                assert_eq!(leaf.active, egui_dock::TabIndex(0));
+            }
+            other => panic!("expected leaf node, got {other:?}"),
+        }
+
+        // Already-corrupted layout.json (active=1 with only 1 tab) also repairs on load.
+        let mut corrupt_saved = saved_dock(&dock);
+        let svp = corrupt_saved.find_tab(&SavedTab::Viewport).unwrap();
+        if let egui_dock::Node::Leaf(leaf) = &mut corrupt_saved[svp.surface][svp.node] {
+            leaf.active = egui_dock::TabIndex(1);
+        }
+        let repaired = Layout {
+            version: VERSION,
+            dock: Some(corrupt_saved),
+            ..Default::default()
+        }
+        .dock()
+        .expect("repaired dock");
+        let vp = repaired.find_tab(&Tab::Viewport).expect("viewport");
+        match &repaired[vp.surface][vp.node] {
+            egui_dock::Node::Leaf(leaf) => {
+                assert_eq!(leaf.tabs, vec![Tab::Viewport]);
+                assert_eq!(leaf.active, egui_dock::TabIndex(0));
+            }
+            other => panic!("expected leaf node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_roblox_keeps_plain_layout() {
+        let mut h = Harness::test_empty();
+        h.run.no_ui = false;
+        h.open_roblox = Some((7090309283, false));
+        assert!(h.plain(), "opening a place via --open-roblox must keep saved layout");
+        h.run.no_ui = true;
+        assert!(!h.plain(), "--no-ui must disable saved layout");
     }
 }

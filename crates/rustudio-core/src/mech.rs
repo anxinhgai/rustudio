@@ -216,7 +216,10 @@ pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8
 pub const LIGHT_TEST_TOLERANCE: u8 = 8; // self-test: lit colours within this many levels (0-255) of Studio's
 // Light grid skylight (lightgrid.rs; Studio measurements "Light grid
 // (skylight)"): read from Studio and a running Studio.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTGRID_CHUNKS: [usize; 3] = [8, 4, 8]; // chunks (32×16×32 voxels of 4 studs) in Studio's grid: 1024×256×1024 studs
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32 (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
 pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the shaders read the grid (DefaultUnified*VS, SmoothClusterVS: pos + normal × 6)
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
 pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies) at most this often
@@ -227,8 +230,14 @@ pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light 
 // (Future: shadow maps, hard; Soft: its 4-stud lighting voxels, which a
 // closed room keeps the light in but an open wall lets it round); Shadows
 // off goes through everything.
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTOCC_CELLS_XZ: usize = 128; // voxels per side
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTOCC_CELLS_XZ: usize = 64; // 6× fewer voxels on single-threaded wasm32
+#[cfg(not(target_arch = "wasm32"))]
 pub const LIGHTOCC_CELLS_Y: usize = 48; // voxels tall
+#[cfg(target_arch = "wasm32")]
+pub const LIGHTOCC_CELLS_Y: usize = 32;
 pub const LIGHTOCC_VOXEL_SOFT: f32 = 4.0; // studs per voxel, LightingStyle Soft (Studio's lighting voxels)
 pub const LIGHTOCC_VOXEL_REAL: f32 = 2.0; // studs per voxel, Realistic (finer for its shadow-mapped lights; estimated)
 pub const LIGHTOCC_AHEAD: f32 = 0.6; // grid centre this many half-widths ahead of the camera (estimated: Place B Newer N4's lights are 250 studs ahead)
@@ -381,6 +390,7 @@ pub const SWIM_FLOAT_SPEED_R6: f32 = 0.446; // the same for R6 (Studio: 0.446 ev
 pub const SWIM_SURFACE_GAP: f32 = 0.19; // the float fades to 0 at the water's surface − this (root centre, studs) …
 pub const SWIM_SURFACE_FADE: f32 = 0.27; // … over this depth (Studio R15 in an 8-deep pool: 1.63 at 7.21, 1.28 at 7.60, 0.26 at 7.77, round 23 movement_probe water; was a step at the capsule centre + 1.5, which stopped at 7.19)
 pub const SWIM_ENTER_WATER: f32 = 0.5; // water occupancy at the root that starts Swimming
+pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plastic 0.7 float, Concrete 2.4 / Metal 7.85 sink)
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table Studio), else (index 1, "UpperTorso" .rdata Studio)
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table Studio), else (index 6, "Torso" .rdata Studio)
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty
@@ -395,12 +405,15 @@ pub const PENDING_MAX: usize = 4096; // ...or as soon as this many are waiting
 pub const DYNAMIC_SETTLE_S: f32 = 5.0; // a per-frame part this long without changes rejoins the static batches
 pub const STATIC_REBUILD_MIN_S: f32 = 3.0; // static rebuilds (a full re-sort + upload) at most this often
 pub const DEPTH_BIAS_STEP: f32 = 4e-7; // per-part relative depth nudge (16 steps) against coplanar flicker
+pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame; the rest wait for the next (estimated; a whole new scene is resolved at once)
+pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
 pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a world step runs on the stepping thread instead of rapier's rayon pool (fan-out costs more than it saves on small active sets). the NPC test place, 205 awake NPC bodies, release, load ~19: 2.5 ms of physics per frame on one thread against 4.6-7.7 ms on the pool
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
 pub const PHYSICS_CARRY_MAX_STEPS: f32 = 3.99999;
 pub const PHYSICS_LENGTH_UNIT: f32 = 5.0; // rapier length scale in studs (sleep thresholds, contact tolerances) (estimated)
 pub const MAX_FRAME_DT: f32 = 1.0 / 15.0; // Play's game step per frame at most (Studio 0.746: PreAnimation dt and DistributedGameTime stop at 0.0667 s however long the frame; waits keep wall time)
+pub const PLAY_STEP_WAIT_MS: f32 = 1000.0 / 15.0; // each display frame waits at most this long for the gameplay step in flight before it shows the last frame again: a Roblox frame draws the state its own DataModel step left; the bound is one MAX_FRAME_DT (estimated: a step this slow is a hitch either way)
 pub const SCRIPT_FRAME_BUDGET_MS: f64 = 6.0; // per side: waiting scripts past this resume next frame (estimated)
 pub const BENCH_TURN_DEG_PER_S: f32 = 36.0; // edit-mode benchmark camera turn rate
 pub const BODY_MOVER_P_SCALE: f32 = 1.0; // legacy BodyMover P/D read as force (torque) per stud (radian) and per stud/s (rad/s) (estimated)
@@ -680,6 +693,7 @@ pub const GUI_MESSAGE_FILL: [f32; 4] = [0.5, 0.5, 0.5, 0.5]; // a Message's full
 pub const GUI_MESSAGE_TEXT_SIZE: f32 = 14.0; // Message / Hint text: Font Legacy at this size, white, centred (Studio 0.747 Message::renderFullScreen / Hint::render2d: setPropsForLegacyAdornDraw2DTextCall(size 14, Legacy, XAlign centre, YAlign centre); a Message adds a black stroke, a Hint none)
 pub const GUI_MIN_FONT_SIZE: f32 = 0.01; // a text size of 0 or NaN (TextSize 0, TextScaled in a 0-tall box) is laid out at this size: Roblox draws nothing, and epaint refuses 0 (estimated; anything this small draws no visible glyph)
 pub const GUI_HINT_HEIGHT: f32 = 20.0; // a Hint's bar: opaque black, this many px from the top of the view, full width (Studio 0.747 Hint::render2d)
+pub const GUI_CULL_MARGIN: f32 = 64.0; // a GUI object whose box, grown by this many px (× its scale), misses its clip draws nothing of its own; its layout, text bounds and children are still worked out (estimated: room for text overflow and shadows outside the box)
 pub const GUI_BUTTON_HOVER_DARKEN: f32 = 0.3; // AutoButtonColor: background darkened this much under the mouse (estimated)
 pub const GUI_BUTTON_PRESS_DARKEN: f32 = 0.5; // ... and while pressed (estimated)
 pub const GUI_SELECTION_RGB: [u8; 3] = [0, 162, 255]; // GuiService.SelectedObject outline (estimated)
@@ -1074,6 +1088,7 @@ pub const HUMANOID_AIR_ACCEL: f32 = 143.0;
 // Instance collector (crates/rustudio-engine/src/runtime.rs Runtime::collect, src/play.rs collect_garbage).
 pub const GC_INTERVAL: f64 = 0.5; // seconds of Play between collector passes
 pub const GC_BUDGET: usize = 20_000; // unparented instances looked at per pass and side
+pub const GC_PASS_MS: f64 = 4.0; // wall time a collector pass may take per side; a pass cut short goes on the next frame (estimated: a welded map destroyed piece by piece made 37–57 ms passes twice a second; Roblox frees instances incrementally, its per-frame LuauGc job bounded by FInt LuaGcMaxKb)
 pub const GC_CYCLE_PASSES: usize = 2; // collector passes a Luau GC cycle is stepped over (each steps heap / this KB; keeps weak instance values clearing on quiet scripts)
 pub const GC_STEP_MIN_KB: usize = 256; // least Luau GC work per collector pass
 pub const GC_STEP_MAX_KB: usize = 16 * 1024; // most Luau GC work per collector pass (bounds the pass's time on huge heaps)
@@ -1158,6 +1173,13 @@ pub const GRASS_NEAR_SAMPLE_POINTS: [[f32; 2]; 32] = [
 /// A panel window (src/panels.rs) eframe couldn't show this many frames in
 /// a row is docked back into the main window (app.rs panel_windows).
 pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
+
+// Asset work off the render path (crates/rustudio-core/src/asset_work.rs, assets.rs MeshCache).
+pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the cores, at least one; estimated)
+pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
+pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
+pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
+pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the RobloxPlayer 0.747 binary names an "Is30FpsThrottleEnabled" setting)
 
 // --------------------------------------------------- physical properties
 

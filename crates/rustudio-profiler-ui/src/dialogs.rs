@@ -87,6 +87,9 @@ impl Dialogs {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn start(&mut self, _want: Want, _fut: std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>>>>) {}
+
     pub fn poll(&mut self) -> Option<Done> {
         let (_, rx) = self.pending.as_ref()?;
         let path = match rx.try_recv() {
@@ -115,7 +118,7 @@ fn export_name(chrome: bool) -> (String, &'static str, &'static str) {
 
 /// "20261119-2315" from the system clock (UTC; just to make names unique).
 fn chrono_like_stamp() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let secs = rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = secs / 86_400;
     let (y, m, d) = civil(days as i64);
     let hm = secs % 86_400;

@@ -3,7 +3,7 @@
 use egui::epaint::TextShape;
 use egui::text::{Fonts, LayoutJob, TextFormat};
 use egui::{FontId, Shape, Stroke};
-use std::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant};
 
 use super::*;
 use rustudio_core::mech;
@@ -16,7 +16,7 @@ fn safe_font_size(size: f32) -> f32 {
     }
 }
 
-fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
+pub(super) fn constrain_font_size(size: f32, min: f32, max: f32) -> f32 {
     let min = safe_font_size(min);
     size.clamp(min, safe_font_size(max).max(min))
 }
@@ -193,7 +193,7 @@ impl TextFitCache {
                 if self.probe_fonts.is_some() {
                     self.probe_building = None;
                 }
-            } else if self.budgeted {
+            } else if self.budgeted && !cfg!(target_arch = "wasm32") {
                 // (made off the main thread; fitting waits for it like text
                 // over the frame's budget does)
                 let (options, definitions) = ctx.fonts(|f| (f.options().clone(), f.definitions().clone()));
@@ -280,6 +280,8 @@ impl TextFitCache {
         bounds: egui::Vec2,
         max: f32,
         simple: bool,
+        line_height: f32,
+        has_custom_size: bool,
         build: impl Fn(f32, bool) -> LayoutJob,
     ) -> Option<f32> {
         let _p = rustudio_core::bench::scope("gui_text_fit");
@@ -301,21 +303,25 @@ impl TextFitCache {
         } else {
             Default::default()
         };
-        // Plain text has a uniform explicit line height. Reject sizes
-        // that cannot fit even one row, allowing for physical-pixel rounding.
-        let line_height = if simple && !style.text.is_empty() {
-            style.sections.first().and_then(|s| s.format.line_height)
-                .filter(|height| height.is_finite() && *height > 0.0)
-        } else {
-            None
+        // Roblox LineHeight scales the gap between lines only, not the single
+        // or final line (`text_rows_height`). Reject sizes that cannot fit even
+        // one row, allowing for physical-pixel rounding.
+        let use_rows_height = !has_custom_size || (line_height - 1.0).abs() >= 1e-4;
+        let measured_height = |galley: &egui::Galley, mid: f32| -> f32 {
+            if use_rows_height {
+                text_rows_height(galley.rows.len(), mid, line_height)
+            } else {
+                galley.size().y
+            }
         };
+        let reject_single = simple && !style.text.is_empty();
         let height_limit = bounds.y + 0.5 + ctx.pixels_per_point().recip();
         // Resume this search at the first unmeasured size next frame.
         // A probe is the smallest unit of atlas work.
         let mut search = || {
             while step < 10 && lo + 1.0 < hi {
                 let mid = ((lo + hi) * 0.5).floor();
-                if line_height.is_some_and(|height| mid * height > height_limit) {
+                if reject_single && mid > height_limit {
                     hi = mid;
                     step += 1;
                     continue;
@@ -325,7 +331,8 @@ impl TextFitCache {
                         std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             let probe = self.probe(ctx, build(mid, false))?;
-                            *entry.insert((probe.size(), probe.intrinsic_size().x))
+                            let sz = egui::vec2(probe.size().x, measured_height(&probe, mid));
+                            *entry.insert((sz, probe.intrinsic_size().x))
                         }
                     };
                     // epaint skips the wrapping loop when the paragraph advance
@@ -346,7 +353,7 @@ impl TextFitCache {
                     } else {
                         let _p = rustudio_core::bench::scope("gui_text_fit_wrapped");
                         let galley = self.probe(ctx, job)?;
-                        let measure = galley.size();
+                        let measure = egui::vec2(galley.size().x, measured_height(&galley, mid));
                         let broken = has_mid_word_break(&galley);
                         self.wrapped.insert(key, ((*galley.job).clone(), measure, broken));
                         (measure, broken)
@@ -413,10 +420,10 @@ fn apply_cell_constraints(d: &Document, lay: Ref, mut cw: f32, mut ch: f32, scal
         let min = vec2(d, c, "MinSize", [0.0, 0.0]);
         let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
         if min[0] <= max[0] {
-            cw = cw.clamp(min[0] * scale, max[0] * scale);
+            cw = cw.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
         }
         if min[1] <= max[1] {
-            ch = ch.clamp(min[1] * scale, max[1] * scale);
+            ch = ch.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
         }
     }
     if let Some(c) = child_of_class(d, lay, "UIAspectRatioConstraint") {
@@ -526,10 +533,6 @@ pub(super) struct LocalHit {
     pub button: bool,
     pub textbox: bool,
     pub sink: bool,
-    /// GuiObject.Active (buttons default to true): a finger on it is the
-    /// GUI's (`gameProcessedEvent`); a button with it off still clicks but
-    /// lets the finger through, as Roblox's thumbstick frame relies on.
-    pub active: bool,
     pub scrolling: bool,
     pub page_layout: Option<Ref>,
     /// Draggable, or holds an enabled UIDragDetector.
@@ -656,32 +659,21 @@ impl Walk<'_, '_> {
     pub(super) fn children(&mut self, parent: Ref, content: Rect, dn: Down) {
         let d = self.input.doc;
         // Folders organize GUI descendants without introducing a layout box.
-        // A UIListLayout / UIGridLayout inside a Folder lays out the Folder's
-        // GuiObjects within the parent's content, as Roblox does (a Folder of
-        // buttons with its own UIListLayout: LBG's skill bar), while a layout
-        // under the parent arranges the parent's direct children only.
         // (what was read is kept for the GUI cache: gui_input.rs cache_marks)
-        fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, folders: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
+        fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
             gui.walk_kids.push(parent);
             for child in children(d, parent) {
                 gui.walk_reads.push((child, by));
                 match d.class_of(child).as_deref() {
-                    Some("Folder") => {
-                        folders.push(child);
-                        gui_children(d, child, out, folders, gui, by)
-                    }
+                    Some("Folder") => gui_children(d, child, out, gui, by),
                     Some(class) if doc::is_a(class, "GuiObject") => out.push(child),
                     _ => {}
                 }
             }
         }
         let mut kids = Vec::new();
-        let mut folders = Vec::new();
-        gui_children(d, parent, &mut kids, &mut folders, self.gui, self.cur);
-        let mut placed = self.place_children(parent, content, dn.scale, false);
-        for folder in folders {
-            placed.extend(self.place_children(folder, content, dn.scale, false));
-        }
+        gui_children(d, parent, &mut kids, self.gui, self.cur);
+        let placed = self.place_children(parent, content, dn.scale, false);
         // Sibling order: ZIndex, then child order.
         let mut sorted = kids;
         sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
@@ -1111,6 +1103,27 @@ impl Walk<'_, '_> {
                     };
                     (gr, sr, ila, mn, mx)
                 }).collect();
+                // An item that grows along a row and on Y is as tall as it
+                // is at the width it grows to (Sizer::flex_heights), before
+                // the lines and their heights are worked out.
+                if !vertical && !wraps {
+                    let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32;
+                    let free = room_main - used;
+                    let gsum: f32 = flex_items.iter().map(|f| f.0).sum();
+                    if free > 0.0 && gsum > 0.0 {
+                        for (i, k) in order.iter().enumerate() {
+                            let (gr, _, _, _, mx) = flex_items[i];
+                            if gr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                let w = (sizes[i].x + free * gr / gsum).min(mx);
+                                sizes[i].y = if reading {
+                                    Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
+                                } else {
+                                    Sizer::new(d, &mut *self).height_at_width(*k, w, content, scale, 0)
+                                };
+                            }
+                        }
+                    }
+                }
                 let lines = list_lines(&sizes, vertical, wraps, room_main, gap);
                 // Across the fill axis: the lines, their gaps and the room
                 // left, shared by the lines (Fill), spread between them, or
@@ -1337,7 +1350,7 @@ impl Walk<'_, '_> {
 
     fn layout_item_size(&mut self, r: Ref, parent: Rect, scale: f32, reading: bool) -> egui::Vec2 {
         if reading {
-            Sizer { d: self.input.doc, m: super::FaceText }.own_size(r, parent, scale, 0)
+            Sizer::new(self.input.doc, super::FaceText).own_size(r, parent, scale, 0)
         } else {
             self.own_size(r, parent, scale, 0)
         }
@@ -1360,9 +1373,8 @@ impl Walk<'_, '_> {
         k
     }
 
-    /// The size of a text object's text, wrapped at `wrap` (AutomaticSize);
-    /// `fit_height` as `AutoText::measure_text`.
-    fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32, fit_height: Option<f32>) -> egui::Vec2 {
+    /// The size of a text object's text, wrapped at `wrap` (AutomaticSize).
+    fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
         let d = self.input.doc;
         let mut text = text_prop(d, r, "Text");
         let is_placeholder = text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox");
@@ -1372,10 +1384,7 @@ impl Walk<'_, '_> {
         let rich = boolp(d, r, "RichText", false);
         let font = font_of(d, r);
         let legacy_scale = legacy_text_scale(&font);
-        let mut size = match fit_height {
-            Some(h) => scaled_text_size(h, scale),
-            None => num(d, r, "TextSize", 14.0) * scale * legacy_scale,
-        };
+        let mut size = num(d, r, "TextSize", 14.0) * scale * legacy_scale;
         if let Some(c) = child_of_class(d, r, "UITextSizeConstraint") {
             size = constrain_font_size(
                 size,
@@ -1472,66 +1481,53 @@ impl Walk<'_, '_> {
 
     fn content_size(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
         let d = self.input.doc;
-        Sizer { d, m: self }.content_size(r, size, scale, auto, depth)
+        Sizer::new(d, self).content_size(r, size, scale, auto, depth)
     }
 
     fn content_size_in(&mut self, r: Ref, size: egui::Vec2, scale: f32, auto: u32, depth: usize, room: f32) -> egui::Vec2 {
         let d = self.input.doc;
-        Sizer { d, m: self }.content_size_in(r, size, scale, auto, depth, room)
+        Sizer::new(d, self).content_size_in(r, size, scale, auto, depth, room)
     }
 
     fn own_size(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize) -> egui::Vec2 {
         let d = self.input.doc;
-        Sizer { d, m: self }.own_size(r, parent, scale, depth)
+        Sizer::new(d, self).own_size(r, parent, scale, depth)
     }
 
     fn own_size_signed(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize) -> egui::Vec2 {
         let d = self.input.doc;
-        Sizer { d, m: self }.own_size_signed(r, parent, scale, depth)
+        Sizer::new(d, self).own_size_signed(r, parent, scale, depth)
     }
 }
 
 /// Measures a text object's text for AutomaticSize (`Walk::measure_text`
 /// in the GUI walk, `FaceText` for a script's read between walks).
 pub(super) trait AutoText {
-    /// `fit_height`: TextScaled growing on X alone sizes its text by the
-    /// box's height (`scaled_text_size`) instead of TextSize.
-    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32, fit_height: Option<f32>) -> egui::Vec2;
+    fn measure_text(&mut self, d: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2;
 }
 
 impl AutoText for &mut Walk<'_, '_> {
-    fn measure_text(&mut self, _: &Document, r: Ref, wrap: f32, scale: f32, fit_height: Option<f32>) -> egui::Vec2 {
-        Walk::measure_text(self, r, wrap, scale, fit_height)
+    fn measure_text(&mut self, _: &Document, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
+        Walk::measure_text(self, r, wrap, scale)
     }
 }
 
-/// The text size of a TextScaled object that grows on X alone: the largest
-/// whole size whose single line fits the box's height (at most 100, like
-/// TextScaled's search; the painted fit then finds the same size in the
-/// grown box). Roblox scales such a label's text to its height and widens
-/// it to the line — the {0, 0}, {1, 0} TextScaled AutomaticSize X name
-/// tags of a horizontal list (LBG's "Accessory" pill, 8 px wide and 2 px
-/// of text when measured at TextSize wrapped in no width).
-pub(super) fn scaled_text_size(height: f32, scale: f32) -> f32 {
-    (height + 0.5).floor().clamp(1.0, 100.0 * scale.max(1.0))
-}
-
-/// Which parent axis (bit 1 = X, bit 2 = Y) each of a GuiObject's Size
-/// scales reads: X and Y, or both the width under SizeConstraint RelativeXX
-/// (1), both the height under RelativeYY (2).
-pub(super) fn scale_axes(d: &Document, r: Ref) -> (u32, u32) {
-    match enum_u32(d.prop(r, "SizeConstraint")) {
-        Some(1) => (1, 1),
-        Some(2) => (2, 2),
-        _ => (1, 2),
-    }
-}
+type SizerMemoKey = (Ref, u32, u32, u32, u32, u32);
 
 /// The AutomaticSize / Size rules, shared by the GUI walk and by
 /// AbsoluteSize reads of objects not laid out yet (`gui::auto_grow_now`).
 pub(super) struct Sizer<'d, M> {
     pub d: &'d Document,
     pub m: M,
+    /// Per-pass memo of `content_size_in` keyed on `(r, size.x, size.y, scale, auto, room)`
+    /// so deeply nested AutomaticSize.XY relayouts stay linear instead of exponential.
+    memo: rustc_hash::FxHashMap<SizerMemoKey, egui::Vec2>,
+}
+
+impl<'d, M> Sizer<'d, M> {
+    pub(super) fn new(d: &'d Document, m: M) -> Self {
+        Self { d, m, memo: Default::default() }
+    }
 }
 
 impl<M: AutoText> Sizer<'_, M> {
@@ -1559,6 +1555,12 @@ impl<M: AutoText> Sizer<'_, M> {
         depth: usize,
         room: f32,
     ) -> egui::Vec2 {
+        let memo_key = (r, size.x.to_bits(), size.y.to_bits(), scale.to_bits(), auto, room.to_bits());
+        if depth > 0 {
+            if let Some(&cached) = self.memo.get(&memo_key) {
+                return cached;
+            }
+        }
         let d = self.d;
         let pad = |name: &str, along: f32| {
             let u = child_of_class(d, r, "UIPadding")
@@ -1586,11 +1588,7 @@ impl<M: AutoText> Sizer<'_, M> {
             // three lines in its 302 px window,
             // checks/plugins/ref/corpus/screens/argon-load-popup.jpg).
             let sz = udim2(d, r, "Size");
-            // TextScaled growing on X alone: text as tall as the box, the
-            // box as wide as that one line (nothing to wrap at).
-            let fit_height = (boolp(d, r, "TextScaled", false) && auto & 1 != 0 && auto & 2 == 0)
-                .then_some(inner.height());
-            let wrap = if fit_height.is_some() || !boolp(d, r, "TextWrapped", false) {
+            let wrap = if !boolp(d, r, "TextWrapped", false) {
                 f32::INFINITY
             } else if auto & 1 != 0 {
                 if sz[0] > 0.0 && inner.width() > 0.0 {
@@ -1602,7 +1600,7 @@ impl<M: AutoText> Sizer<'_, M> {
             } else {
                 inner.width()
             };
-            ext = self.m.measure_text(d, r, wrap, scale, fit_height);
+            ext = self.m.measure_text(d, r, wrap, scale);
         }
         let kids: Vec<Ref> = children(d, r)
             .into_iter()
@@ -1611,6 +1609,19 @@ impl<M: AutoText> Sizer<'_, M> {
                     && boolp(d, *c, "Visible", true)
             })
             .collect();
+        // Growing on X, its children may take the room its parent leaves
+        // it, not its width before growing: a wrapped label sized by Scale
+        // in a frame of no width otherwise wrapped a character per line
+        // (ExpChat's translation notice). With no bound on that room (the
+        // frame measured for its natural size: a flex item before it
+        // fills), they take their own: a game details page's title, in
+        // an AutomaticSize XY row in a Fill column, wrapped a character per
+        // line at the row's 0 width.
+        let kid_room = if auto & 1 != 0 {
+            if room.is_finite() { (room - pl - pr).max(inner.width()) } else { f32::INFINITY }
+        } else {
+            inner.width()
+        };
         if let Some(lay) = child_of_class(d, r, "UIListLayout") {
             let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
@@ -1620,15 +1631,24 @@ impl<M: AutoText> Sizer<'_, M> {
                 } else {
                     inner.width()
                 } + p[1] * scale;
-            let sizes: Vec<egui::Vec2> = kids
+            let mut sizes: Vec<egui::Vec2> = kids
                 .iter()
-                .map(|k| self.auto_child_size(*k, inner, scale, auto, depth + 1))
+                .map(|k| self.auto_child_size(*k, inner, kid_room, scale, auto, depth + 1))
                 .collect();
             // A wrapping list breaks at the fill axis' extent — unless that
             // axis is the one growing (nothing to wrap at: one line).
             let main_auto = if vertical { auto & 2 != 0 } else { auto & 1 != 0 };
             let room = if vertical { inner.height() } else { inner.width() };
-            let lines = list_lines(&sizes, vertical, boolp(d, lay, "Wraps", false) && !main_auto, room, gap);
+            let wraps = boolp(d, lay, "Wraps", false) && !main_auto;
+            // A row that isn't growing on X fills its width as `place_children`
+            // lays it out: the items that flex wider are as tall as they are
+            // at their new width.
+            if !vertical && !main_auto && !wraps {
+                let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * kids.len().saturating_sub(1) as f32;
+                let fill = enum_u32(d.prop(lay, "HorizontalFlex")) == Some(1);
+                self.flex_heights(&kids, &mut sizes, inner, room - used, fill, scale, depth + 1);
+            }
+            let lines = list_lines(&sizes, vertical, wraps, room, gap);
             let along = lines.iter().map(|l| l.along).fold(0.0f32, f32::max);
             let across = lines.iter().map(|l| l.across).sum::<f32>() + gap * lines.len().saturating_sub(1) as f32;
             let e = if vertical {
@@ -1713,7 +1733,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 }
                 let szs: Vec<egui::Vec2> = cells
                     .iter()
-                    .map(|c| self.auto_child_size(*c, inner, scale, auto, depth + 1))
+                    .map(|c| self.auto_child_size(*c, inner, kid_room, scale, auto, depth + 1))
                     .collect();
                 max_minor = max_minor.max(szs.len());
                 rows_cells.push(szs);
@@ -1747,7 +1767,7 @@ impl<M: AutoText> Sizer<'_, M> {
             }
         } else {
             for k in kids {
-                let s = self.auto_child_size(k, inner, scale, auto, depth + 1);
+                let s = self.auto_child_size(k, inner, kid_room, scale, auto, depth + 1);
                 let p = udim2(d, k, "Position");
                 let anchor = vec2(d, k, "AnchorPoint", [0.0, 0.0]);
                 let at = egui::vec2(
@@ -1757,7 +1777,11 @@ impl<M: AutoText> Sizer<'_, M> {
                 ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
             }
         }
-        egui::vec2(ext.x + pl + pr, ext.y + pt + pb)
+        let out = egui::vec2(ext.x + pl + pr, ext.y + pt + pb);
+        if depth > 0 {
+            self.memo.insert(memo_key, out);
+        }
+        out
     }
 
     /// A child's size as its AutomaticSize parent (growing on `auto`'s axes)
@@ -1767,25 +1791,20 @@ impl<M: AutoText> Sizer<'_, M> {
     /// Archimedes' window (an AutomaticSize Y button whose content sits in a
     /// `UDim2.new(1, 0, 1, -20)` frame: Studio shows the whole panel,
     /// checks/plugins/ref/corpus/screens/archimedes-click-main.jpg).
-    pub(super) fn auto_child_size(&mut self, k: Ref, inner: Rect, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
-        let mut s = self.own_size_in_auto(k, inner, scale, depth, auto).max(egui::Vec2::ZERO);
+    pub(super) fn auto_child_size(&mut self, k: Ref, inner: Rect, room: f32, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
+        // A parent growing on X leaves its children the room it may grow
+        // into, not its width before growing.
+        let room_x = if auto & 1 != 0 { room.max(inner.width()) } else { inner.width() };
+        let mut s = self.own_size_in_auto(k, inner, scale, depth, auto, room_x).max(egui::Vec2::ZERO);
         if depth >= 24 {
             return s;
         }
         let sz = udim2(self.d, k, "Size");
-        // A Scale counts as growing only when it reads a growing axis: under
-        // SizeConstraint RelativeXX a child's height follows the parent's
-        // width, which an AutomaticSize Y list has (LBG's limited emotes: a
-        // column of {1, 0}, {0.932, 0} RelativeXX cards, each with a 0.48
-        // UIAspectRatioConstraint frame inside — measured as "sized by the
-        // growing axis" the frame derived 500 px of height from its width
-        // and the 300 px list grew to 900).
-        let (rx, ry) = scale_axes(self.d, k);
         let grows = |axis: u32, sc: f32| auto & axis != 0 && sc != 0.0;
-        let (gx, gy) = (grows(rx, sz[0]), grows(ry, sz[2]));
+        let (gx, gy) = (grows(1, sz[0]), grows(2, sz[2]));
         if gx || gy {
             let axes = (gx as u32) | ((gy as u32) << 1);
-            let c = self.content_size_in(k, s, scale, axes, depth, inner.width());
+            let c = self.content_size_in(k, s, scale, axes, depth, room);
             if gx {
                 s.x = s.x.max(c.x);
             }
@@ -1794,6 +1813,66 @@ impl<M: AutoText> Sizer<'_, M> {
             }
         }
         s
+    }
+
+    /// A horizontal row's items grown by `room` (UIFlexItem's grow ratio, or
+    /// every item when the layout's HorizontalFlex is Fill), and those
+    /// growing on Y made as tall as their content is at the new width (an
+    /// item sized 0 wide measured first at 0: ExpChat's TextContainer wrapped
+    /// the typed text a word per line, the chat input over 200 px tall).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flex_heights(
+        &mut self,
+        kids: &[Ref],
+        sizes: &mut [egui::Vec2],
+        parent: Rect,
+        room: f32,
+        fill: bool,
+        scale: f32,
+        depth: usize,
+    ) {
+        let d = self.d;
+        if !room.is_finite() || room <= 0.0 || kids.is_empty() || depth >= 24 {
+            return;
+        }
+        let ratios: Vec<f32> = kids
+            .iter()
+            .map(|k| match child_of_class(d, *k, "UIFlexItem") {
+                Some(item) => flex_ratios(d, item).0,
+                None => if fill { 1.0 } else { 0.0 },
+            })
+            .collect();
+        let sum: f32 = ratios.iter().sum();
+        if sum <= 0.0 {
+            return;
+        }
+        for ((k, s), r) in kids.iter().zip(sizes.iter_mut()).zip(&ratios) {
+            if *r > 0.0 {
+                let mx = child_of_class(d, *k, "UISizeConstraint")
+                    .map_or(f32::INFINITY, |c| vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY])[0] * scale);
+                s.x = (s.x + room * r / sum).min(mx);
+                if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                    s.y = self.height_at_width(*k, s.x, parent, scale, depth);
+                }
+            }
+        }
+    }
+
+    /// An AutomaticSize Y object's height when it is `width` wide.
+    pub(super) fn height_at_width(&mut self, r: Ref, width: f32, parent: Rect, scale: f32, depth: usize) -> f32 {
+        let d = self.d;
+        let s = udim2(d, r, "Size");
+        let mut base = s[2] * parent.height() + s[3] * scale;
+        if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+            let min = vec2(d, c, "MinSize", [0.0, 0.0]);
+            let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
+            if min[1] <= max[1] {
+                base = base.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
+            }
+        }
+        let c = self.content_size_in(r, egui::vec2(width, base), scale, 2, depth, width);
+        let ui_scale = child_of_class(d, r, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
+        base.max(c.y) * ui_scale
     }
 
     /// A GuiObject's size from Size, AutomaticSize and its constraints (and UIScale).
@@ -1805,10 +1884,11 @@ impl<M: AutoText> Sizer<'_, M> {
     /// (AbsoluteSize -1, -1 for a Size of -1 px offset, the box placed with
     /// it; Emitter2D's jitter fix makes them for particles near their end).
     pub(super) fn own_size_signed(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize) -> egui::Vec2 {
-        self.own_size_in_auto(r, parent, scale, depth, 0)
+        self.own_size_in_auto(r, parent, scale, depth, 0, parent.width())
     }
 
-    fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32) -> egui::Vec2 {
+    /// `parent_room`: the width the parent may be, for what grows on X in it.
+    fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32, parent_room: f32) -> egui::Vec2 {
         let d = self.d;
         let s = udim2(d, r, "Size");
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2): the
@@ -1827,10 +1907,10 @@ impl<M: AutoText> Sizer<'_, M> {
             let min = vec2(d, c, "MinSize", [0.0, 0.0]);
             let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
             if min[0] <= max[0] {
-                size.x = size.x.clamp(min[0] * scale, max[0] * scale);
+                size.x = size.x.clamp(constraint_bound(min[0], scale), constraint_bound(max[0], scale));
             }
             if min[1] <= max[1] {
-                size.y = size.y.clamp(min[1] * scale, max[1] * scale);
+                size.y = size.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
             }
         }
         if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {
@@ -1840,9 +1920,8 @@ impl<M: AutoText> Sizer<'_, M> {
             // auto-growing axis isn't constrained yet (e.g. a 1:1 square thumbnail
             // with Size {1,0},{1,0} in an AutomaticSize.Y card), so derive that axis
             // from the known fixed axis instead of collapsing to 0.
-            let (rx, ry) = scale_axes(d, r);
-            let auto_gx = parent_auto & rx != 0 && s[0] != 0.0;
-            let auto_gy = parent_auto & ry != 0 && s[2] != 0.0;
+            let auto_gx = parent_auto & 1 != 0 && s[0] != 0.0;
+            let auto_gy = parent_auto & 2 != 0 && s[2] != 0.0;
             if enum_u32(d.prop(c, "AspectType")) == Some(1) {
                 if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
                     size.x = size.y * ratio;
@@ -1873,18 +1952,38 @@ impl<M: AutoText> Sizer<'_, M> {
             let px = udim2(d, r, "Position");
             let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
             let pos_x = px[0] * parent.width() + px[1] * scale;
+            // In a parent growing on X, the room is what it may grow to (a
+            // game details page's title: an AutomaticSize XY label in an
+            // AutomaticSize XY row of no width wrapped a character per line).
             let room = if anchor[0] > 0.5 {
                 pos_x / anchor[0]
             } else {
-                (parent.width() - pos_x) / (1.0 - anchor[0]).max(1e-3)
+                (parent_room - pos_x) / (1.0 - anchor[0]).max(1e-3)
             }
-            .min(parent.width())
+            .min(parent_room)
             .max(0.0);
+            // A UISizeConstraint's MaxSize is as wide as wrapped content
+            // grows (what doesn't wrap still grows past it, as above):
+            // ExpChat's translation notice, an XY bubble of MaxSize 300
+            // holding two wrapped labels, wraps them at 300 less its padding.
+            let room = match child_of_class(d, r, "UISizeConstraint") {
+                Some(c) if auto & 1 != 0 => room.min(vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY])[0] * scale),
+                _ => room,
+            };
+            let old_x = size.x;
             let c = self.content_size_in(r, size, scale, auto, depth, room);
             if auto & 1 != 0 {
                 size.x = size.x.max(c.x);
             }
-            if auto & 2 != 0 {
+            if auto == 3 && size.x > old_x {
+                // Growing on both axes, the content is laid out again at the
+                // width it settled on: children sized by Scale on X and
+                // wrapped text take that width, and the height is what they
+                // need there. Freezing X (auto = 2) keeps nested XY containers
+                // bounded together with the per-Sizer memo.
+                let c = self.content_size_in(r, size, scale, 2, depth, size.x);
+                size.y = size.y.max(c.y);
+            } else if auto & 2 != 0 {
                 size.y = size.y.max(c.y);
             }
         }
@@ -2048,6 +2147,13 @@ impl Walk<'_, '_> {
             let c = color(d, r, "GroupColor3", [1.0, 1.0, 1.0]);
             me.tint = [me.tint[0] * c[0], me.tint[1] * c[1], me.tint[2] * c[2]];
         }
+        // Wholly outside its clip (and unturned): nothing of its own shows,
+        // so its own drawing is skipped; its box, hits, text bounds and
+        // children are still worked out (mech::GUI_CULL_MARGIN leaves room
+        // for what draws past the box: text overflow, shadows).
+        let culled = me.aff.is_id()
+            && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
+            && child_of_class(d, r, "UIStroke").is_none();
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
@@ -2075,11 +2181,23 @@ impl Walk<'_, '_> {
 
         let items_before = self.items.len();
         // UIBlur: what's behind, blurred, under the object's own background.
-        self.blur(r, rect, &me);
+        if !culled {
+            self.blur(r, rect, &me);
+        }
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
+        // (each corner's radius when set, else CornerRadius: Foundation's
+        // StyleSheets set the four; drawn with one radius, the corners'
+        // largest, as the rounded paths here take one)
         let mut corner = child_of_class(d, r, "UICorner").map(|c| {
-            let u = udim(d, c, "CornerRadius");
-            u[0] * rect.width().min(rect.height()) + u[1] * me.scale
+            let base = udim(d, c, "CornerRadius");
+            crate::runtime::UICORNER_RADII
+                .iter()
+                .map(|k| match d.prop(c, k) {
+                    Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                    _ => base,
+                })
+                .map(|u| u[0] * rect.width().min(rect.height()) + u[1] * me.scale)
+                .fold(0.0f32, f32::max)
         });
         // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
         // blackBkg_square/_round.png, black at 179/255 with an 8 px
@@ -2094,7 +2212,9 @@ impl Walk<'_, '_> {
             corner = Some(8.0 * me.scale);
         }
         // UIShadow: the box's drop shadow, under its background.
-        self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        if !culled {
+            self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        }
         let gradient = child_of_class(d, r, "UIGradient");
         let is_button = doc::is_a(&class, "GuiButton");
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
@@ -2117,7 +2237,9 @@ impl Walk<'_, '_> {
         // dialog_*.png 9-sliced over the box (gui_fx.rs), not the colour.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
         if chat_style {
-            self.chat_frame(frame_style, rect, &me);
+            if !culled {
+                self.chat_frame(frame_style, rect, &me);
+            }
             bg_t = 1.0;
         }
         // A ViewportFrame's background is inside its image (vf_render.rs).
@@ -2131,13 +2253,17 @@ impl Walk<'_, '_> {
             text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0
         });
         let border_stroke = stroke.filter(|_| !stroke_on_text).and_then(|s| {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
+            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                num(d, s, "Thickness", 0.05) * rect.width().min(rect.height()).max(0.0)
+            } else {
+                num(d, s, "Thickness", 1.0) * me.scale
+            };
             let st = num(d, s, "Transparency", 0.0);
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
-        if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if !culled && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
             let a = (1.0 - bg_t) * me.alpha;
             let tint = me.tint;
             // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
@@ -2268,14 +2394,14 @@ impl Walk<'_, '_> {
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
-        if matches!(class.as_str(), "ImageLabel" | "ImageButton") {
+        if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
-        if matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
+        if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
             self.image(r, rect, &me, gradient, corner);
         }
-        if class == "ViewportFrame" {
+        if !culled && class == "ViewportFrame" {
             self.viewport_frame(r, rect, &me);
         }
         if text_class {
@@ -2286,7 +2412,12 @@ impl Walk<'_, '_> {
             // object's box (its Contextual UIStroke keeps its own colour,
             // or its own UIGradient's).
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
+            let drawn_before = self.items.len();
             let (tb, fits) = self.text(r, &class, text_rect, &me, stroke.filter(|_| stroke_on_text), fill_grad, rect);
+            // (laid out for its TextBounds, not drawn)
+            if culled {
+                self.items.truncate(drawn_before);
+            }
             gb.text = tb;
             gb.text_fits = fits;
         }
@@ -2319,7 +2450,6 @@ impl Walk<'_, '_> {
                 button: interactable && is_button,
                 textbox,
                 sink: (interactable && (is_button || textbox)) || active,
-                active: boolp(d, r, "Active", interactable && is_button),
                 scrolling: scrolling_enabled,
                 page_layout,
                 drag: interactable
@@ -2437,23 +2567,7 @@ impl Walk<'_, '_> {
             );
             let canvas_rect = Rect::from_min_size(origin, canvas);
             // UIPadding pads inside the canvas (not added on top of CanvasSize).
-            // On an AutomaticCanvasSize axis the children's Scale follows the
-            // ScrollingFrame itself, not the canvas it grew — Roblox lays an
-            // automatic canvas' children out against the frame, so a
-            // UIGridLayout of (0.2, 0.35) cells in an automatic-Y canvas
-            // keeps 0.35 of the window instead of 0.35 of a canvas that then
-            // holds more again (a shop's cards 2.4x too tall after one
-            // frame, taller after each). The canvas is still the scroll
-            // range; `content_size_in` above measured the children the same
-            // way, and `runtime_ext::scroll_geometry` reads them so.
-            let basis = Rect::from_min_size(
-                canvas_rect.min,
-                egui::vec2(
-                    if acs & 1 != 0 { rect.width().min(canvas.x - inset_v).max(0.0) } else { canvas.x },
-                    if acs & 2 != 0 { rect.height().min(canvas.y - inset_h).max(0.0) } else { canvas.y },
-                ),
-            );
-            let mut inner_canvas = padded(d, r, basis, me.scale);
+            let mut inner_canvas = padded(d, r, canvas_rect, me.scale);
             if chat_style {
                 inner_canvas = inner_canvas.shrink(17.0 * me.scale);
             }
@@ -3039,6 +3153,7 @@ impl Walk<'_, '_> {
         if text.is_empty() && !focused {
             return (Some([0.0, size]), size <= rect.height() + 0.5);
         }
+        let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
         let simple = !rich && !truncate && single_line_ascii(&text);
         let mut fitted = Some(size);
         if scaled {
@@ -3047,7 +3162,7 @@ impl Walk<'_, '_> {
                 .unwrap_or(100.0)
                 .min(100.0)
                 * me.scale.max(1.0);
-            fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, &build);
+            fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
             if let Some(fitted) = fitted {
                 size = fitted;
                 if let Some(c) = tsc {
@@ -3081,6 +3196,14 @@ impl Walk<'_, '_> {
             return (None, false);
         };
         let gs = galley.size();
+        // Roblox LineHeight adds spacing between lines only; epaint pads each
+        // row below the glyphs to `size * line_height`, so align vertically by
+        // the visual glyph block height rather than the padded galley height.
+        let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
+            gs.y
+        } else {
+            text_rows_height(galley.rows.len(), size, line_height)
+        };
         // The galley's rows are aligned around x by its halign.
         let x = match xa {
             0 => rect.left(),
@@ -3089,8 +3212,8 @@ impl Walk<'_, '_> {
         };
         let y = match ya {
             0 => rect.top(),
-            2 => rect.bottom() - gs.y,
-            _ => rect.center().y - gs.y * 0.5,
+            2 => rect.bottom() - vis_h,
+            _ => rect.center().y - vis_h * 0.5,
         };
         // Sync script cursor/selection writes so drawing reflects live CursorPosition/SelectionStart.
         let (tb_cur, tb_sel) = if focused {
@@ -3211,7 +3334,11 @@ impl Walk<'_, '_> {
             ));
         }
         if let Some(s) = ui_stroke {
-            let th = num(d, s, "Thickness", 1.0) * me.scale;
+            let th = if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                num(d, s, "Thickness", 0.05) * box_rect.width().min(box_rect.height()).max(0.0)
+            } else {
+                num(d, s, "Thickness", 1.0) * me.scale
+            };
             let st = num(d, s, "Transparency", 0.0);
             if th > 0.0 && st < 1.0 {
                 outline = Some((
@@ -3246,18 +3373,26 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            for k in 0..8 {
-                let a = std::f32::consts::TAU * k as f32 / 8.0;
-                let at = pos + egui::vec2(a.cos(), a.sin()) * th;
-                let ts = match &tinted {
-                    Some(g) => TextShape::new(at, g.clone(), c),
-                    None => {
-                        let mut ts = TextShape::new(at, galley.clone(), c);
-                        ts.override_text_color = Some(c);
-                        ts
-                    }
-                };
-                self.push(Shape::Text(ts), &text_down);
+            let mut push_ring = |radius: f32, taps: usize| {
+                for k in 0..taps {
+                    let a = std::f32::consts::TAU * k as f32 / taps as f32;
+                    let at = pos + egui::vec2(a.cos(), a.sin()) * radius;
+                    let ts = match &tinted {
+                        Some(g) => TextShape::new(at, g.clone(), c),
+                        None => {
+                            let mut ts = TextShape::new(at, galley.clone(), c);
+                            ts.override_text_color = Some(c);
+                            ts
+                        }
+                    };
+                    self.push(Shape::Text(ts), &text_down);
+                }
+            };
+            if th > 1.25 {
+                push_ring(th * 0.5, 8);
+                push_ring(th, if th > 1.5 { 12 } else { 8 });
+            } else {
+                push_ring(th, 8);
             }
         }
         let fill = match &fill_grad {
@@ -3468,7 +3603,7 @@ mod tests {
                                     hi = mid;
                                 }
                             }
-                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), build);
+                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), 1.0, false, build);
                             assert_eq!(fitted, Some(lo as f32), "{text:?} {width}×{height} max {max}");
                         }
                     }
@@ -3495,11 +3630,56 @@ mod tests {
                     job.round_output_to_gui = false;
                     job
                 };
-                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, build).unwrap();
+                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build).unwrap();
                 let g = ctx.fonts_mut(|fonts| fonts.layout_job(build(fitted, true)));
                 assert_eq!(g.rows.len(), 1, "{word} at size {fitted} wrapped into {} rows", g.rows.len());
                 assert!(!has_mid_word_break(&g), "{word} broke mid-word");
             }
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn text_scaled_single_line_is_not_shrunk_by_line_height() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            let mut cache = TextFitCache::default();
+            let width = 360.0;
+            let height = 45.0;
+            let line_height = 3.0;
+            let build = |size: f32, wrap: bool| {
+                let mut job = LayoutJob::simple(
+                    "<0> Player, Level: 2".into(),
+                    FontId::proportional(size),
+                    egui::Color32::WHITE,
+                    if wrap { width } else { f32::INFINITY },
+                );
+                job.sections[0].format.line_height = Some(size * line_height);
+                job.round_output_to_gui = false;
+                job
+            };
+            let fitted_lh3 = cache
+                .size(&ctx, egui::vec2(width, height), 100.0, true, line_height, false, build)
+                .unwrap();
+            let build_lh1 = |size: f32, wrap: bool| {
+                let mut job = LayoutJob::simple(
+                    "<0> Player, Level: 2".into(),
+                    FontId::proportional(size),
+                    egui::Color32::WHITE,
+                    if wrap { width } else { f32::INFINITY },
+                );
+                job.sections[0].format.line_height = Some(size);
+                job.round_output_to_gui = false;
+                job
+            };
+            let fitted_lh1 = cache
+                .size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build_lh1)
+                .unwrap();
+            assert_eq!(
+                fitted_lh3, fitted_lh1,
+                "single-line TextScaled with LineHeight=3 must match LineHeight=1 (got {fitted_lh3} vs {fitted_lh1})"
+            );
+            assert!(fitted_lh3 >= 24.0, "expected full-box size, got {fitted_lh3}");
         });
         output.textures_delta.clear();
     }
@@ -3737,53 +3917,6 @@ mod layout_tests {
         out.textures_delta.clear();
     }
 
-    /// A UIListLayout inside a Folder lays out the Folder's GuiObjects within
-    /// the parent's content (LBG's skill bar: Skills.Container.Buttons is a
-    /// Folder holding the UIListLayout and the cloned skill buttons); a
-    /// layout under the parent arranges the parent's direct children only,
-    /// a Folder's children keeping their own Position.
-    #[test]
-    fn list_layout_in_a_folder() {
-        let mut doc = Document::new_place();
-        let root = doc.dom.root_ref();
-        let tile = |doc: &mut Document, parent: Ref, n: i32| {
-            doc.dom.insert(parent, InstanceBuilder::new("TextButton").with_property("LayoutOrder", n)
-                .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 20))))
-        };
-        let container = doc.dom.insert(root, InstanceBuilder::new("Frame"));
-        let buttons = doc.dom.insert(container, InstanceBuilder::new("Folder"));
-        doc.dom.insert(buttons, InstanceBuilder::new("UIListLayout")
-            .with_property("FillDirection", Enum::from_u32(0))
-            .with_property("Padding", UDim::new(0.0, 5)));
-        let skills: Vec<Ref> = (0..3).map(|n| tile(&mut doc, buttons, n)).collect();
-        // The parent's own list leaves a Folder's children alone.
-        let listed = doc.dom.insert(root, InstanceBuilder::new("Frame"));
-        doc.dom.insert(listed, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(1)));
-        let own: Vec<Ref> = (0..2).map(|n| tile(&mut doc, listed, n)).collect();
-        let folder = doc.dom.insert(listed, InstanceBuilder::new("Folder"));
-        let loose = tile(&mut doc, folder, 9);
-        let ctx = egui::Context::default();
-        let mut gui = Gui::default();
-        let cam = Camera::default();
-        let mut store = AssetStore::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 100.0));
-        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 };
-            walk.children(container, rect, dn);
-            walk.children(listed, rect, dn);
-            let b_ = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.clone();
-            let at: Vec<[f32; 2]> = skills.iter().map(|t| b_(*t).pos).collect();
-            assert_eq!(at, vec![[0.0, 0.0], [45.0, 0.0], [90.0, 0.0]], "the Folder's list lays its buttons out in a row");
-            let at: Vec<[f32; 2]> = own.iter().map(|t| b_(*t).pos).collect();
-            assert_eq!(at, vec![[0.0, 0.0], [0.0, 20.0]], "the parent's list arranges its direct children");
-            assert_eq!(b_(loose).pos, [0.0, 0.0], "a Folder's child without a layout of its own keeps its Position");
-        });
-        out.textures_delta.clear();
-    }
-
     /// UIShadow: a drop shadow of the box — soft over BlurRadius (10 px:
     /// from 5 px inside the box's edge to 5 px out), in its Color at
     /// 1 - Transparency — drawn under the box's background.
@@ -3950,96 +4083,128 @@ mod layout_tests {
         }
     }
 
-    /// An AutomaticSize Y list of RelativeXX cards ({1, 0}, {0.5, 0}: as
-    /// tall as half the list's width) is as tall as the cards: a card's
-    /// height follows the list's width, not the height being worked out, so
-    /// the card counts with its Size — not with what it holds, where a
-    /// {1, 0}, {1, 0} frame under a 0.25 UIAspectRatioConstraint would derive
-    /// 400 px of height from its width (LBG's limited emotes column, 3x too
-    /// tall, its header and footer centred off the screen).
+    /// An AutomaticSize XY bubble of no size with a UISizeConstraint and two
+    /// wrapped labels sized by Scale on X (ExpChat's translation notice):
+    /// the labels wrap at MaxSize less the padding, and the bubble is as
+    /// tall as they are at that width, not a character per line.
     #[test]
-    fn auto_size_counts_relative_xx_children_by_size() {
+    fn automatic_xy_bubble_wraps_at_its_max_width() {
         let mut doc = Document::new_place();
         let root = doc.dom.root_ref();
-        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
-        let list = doc.dom.insert(page, InstanceBuilder::new("Frame")
-            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 0)))
-            .with_property("AutomaticSize", Enum::from_u32(2)));
-        doc.dom.insert(list, InstanceBuilder::new("UIListLayout"));
-        let mut cards = Vec::new();
-        for n in 0..3 {
-            let card = doc.dom.insert(list, InstanceBuilder::new("Frame")
-                .with_property("LayoutOrder", n)
-                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.5, 0)))
-                .with_property("SizeConstraint", Enum::from_u32(1)));
-            let tall = doc.dom.insert(card, InstanceBuilder::new("Frame")
-                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))));
-            doc.dom.insert(tall, InstanceBuilder::new("UIAspectRatioConstraint")
-                .with_property("AspectRatio", 0.25f32));
-            cards.push((card, tall));
-        }
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let bubble = doc.dom.insert(holder, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(3)));
+        doc.dom.insert(bubble, InstanceBuilder::new("UIListLayout")
+            .with_property("Padding", UDim::new(0.0, 10)));
+        doc.dom.insert(bubble, InstanceBuilder::new("UISizeConstraint")
+            .with_property("MaxSize", Vector2::new(300.0, 400.0)));
+        doc.dom.insert(bubble, InstanceBuilder::new("UIPadding")
+            .with_property("PaddingLeft", UDim::new(0.0, 10))
+            .with_property("PaddingRight", UDim::new(0.0, 10))
+            .with_property("PaddingTop", UDim::new(0.0, 10))
+            .with_property("PaddingBottom", UDim::new(0.0, 10)));
+        let label = |order: i32, text: &str| InstanceBuilder::new("TextLabel")
+            .with_property("LayoutOrder", order)
+            .with_property("Text", text.to_string())
+            .with_property("TextSize", 16.0f32)
+            .with_property("TextWrapped", true)
+            .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(2));
+        let title = doc.dom.insert(bubble, label(0, "Chat translation is on for supported languages"));
+        let body = doc.dom.insert(bubble, label(1, &"Messages you send and receive will be translated. ".repeat(2)));
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
         let cam = Camera::default();
         let mut store = AssetStore::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
-            let b_ = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.clone();
-            let l = b_(list);
-            assert!((l.size[0] - 100.0).abs() < 0.01 && (l.size[1] - 150.0).abs() < 0.01, "three 50 px cards: {:?}", l.size);
-            for (n, (card, tall)) in cards.iter().enumerate() {
-                let c = b_(*card);
-                assert!((c.size[1] - 50.0).abs() < 0.01 && (c.pos[1] - 50.0 * n as f32).abs() < 0.01, "card {n}: {:?} at {:?}", c.size, c.pos);
-                // The aspect frame fits within its 100 x 50 card: 12.5 x 50.
-                let t = b_(*tall);
-                assert!((t.size[0] - 12.5).abs() < 0.01 && (t.size[1] - 50.0).abs() < 0.01, "aspect frame {n}: {:?}", t.size);
-            }
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
+            let (b, t, m) = (size(bubble), size(title), size(body));
+            assert!(b[0] > 200.0 && b[0] <= 300.0, "the bubble grows to its MaxSize at most: {b:?}");
+            assert!((t[0] - (b[0] - 20.0)).abs() < 0.5 && (m[0] - (b[0] - 20.0)).abs() < 0.5, "labels take its width: {t:?} {m:?}");
+            assert!(t[1] < 80.0 && m[1] < 120.0, "wrapped at that width, not a character per line: {t:?} {m:?}");
+            assert!((b[1] - (t[1] + m[1] + 10.0 + 20.0)).abs() < 0.5, "as tall as they are: {b:?} {t:?} {m:?}");
         });
         out.textures_delta.clear();
     }
 
-    /// A TextScaled label growing on X alone ({0, 0}, {0, 20}) has its text
-    /// as tall as its box and is as wide as that line: as wide as the same
-    /// text at TextSize 20 growing on X (LBG's "Accessory" tag).
+    /// A wrapped AutomaticSize XY label in an AutomaticSize XY row of no
+    /// size, in a column that fills a horizontal list (UIFlexItem Fill):
+    /// the label is one line as wide as its text, not a character per line
+    /// (a game details page's title).
     #[test]
-    fn text_scaled_auto_x_sizes_text_by_height() {
+    fn wrapped_label_in_auto_row_of_a_fill_column() {
         let mut doc = Document::new_place();
         let root = doc.dom.root_ref();
-        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
-        // (SourceSans: Font.Legacy draws at 1.5 x TextSize, a fitted size as is)
-        let scaled = doc.dom.insert(page, InstanceBuilder::new("TextLabel")
-            .with_property("Text", "Accessory")
-            .with_property("Font", Enum::from_u32(3))
-            .with_property("TextScaled", true)
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let item = doc.dom.insert(holder, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(2)));
+        doc.dom.insert(item, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(0)));
+        let auto_xy = |name: &str| InstanceBuilder::new("Frame").with_name(name)
+            .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(3));
+        let column = doc.dom.insert(item, auto_xy("ContentColumn"));
+        doc.dom.insert(column, InstanceBuilder::new("UIListLayout"));
+        doc.dom.insert(column, InstanceBuilder::new("UIFlexItem").with_property("FlexMode", Enum::from_u32(3)));
+        let row = doc.dom.insert(column, auto_xy("Row"));
+        doc.dom.insert(row, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(0)));
+        let label = doc.dom.insert(row, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "A game with a title")
+            .with_property("TextSize", 30.0f32)
             .with_property("TextWrapped", true)
-            .with_property("TextSize", 14.0f32)
-            .with_property("AutomaticSize", Enum::from_u32(1))
-            .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 20))));
-        let plain = doc.dom.insert(page, InstanceBuilder::new("TextLabel")
-            .with_property("Text", "Accessory")
-            .with_property("Font", Enum::from_u32(3))
-            .with_property("TextSize", 20.0f32)
-            .with_property("AutomaticSize", Enum::from_u32(1))
-            .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 40)))
-            .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 20))));
+            .with_property("AutomaticSize", Enum::from_u32(3)));
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
         let cam = Camera::default();
         let mut store = AssetStore::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
-            let (s, p) = (size(scaled), size(plain));
-            assert!((s[1] - 20.0).abs() < 0.01, "keeps its height: {s:?}");
-            assert!(s[0] > 40.0 && (s[0] - p[0]).abs() < 0.01, "as wide as the 20 px line: {s:?} vs {p:?}");
+            let (c, l) = (size(column), size(label));
+            assert!((c[0] - 900.0).abs() < 0.5, "the column fills the row: {c:?}");
+            assert!(l[0] > 150.0 && l[1] < 50.0, "one line as wide as its text: {l:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A label scrolled far out of its ScrollingFrame draws nothing, yet is
+    /// laid out: its box (AbsolutePosition / AbsoluteSize) is where it is.
+    #[test]
+    fn fully_clipped_label_still_reports_its_box() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let scroll = doc.dom.insert(holder, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 1000))));
+        let label = doc.dom.insert(scroll, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "far down")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 500)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 20))));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = walk.boxes.iter().find(|(k, _)| *k == label).expect("the label's box").1;
+            assert!((b.pos[1] - 500.0).abs() < 0.5 && (b.size[0] - 80.0).abs() < 0.5, "{b:?}");
+            assert!(walk.items.iter().all(|i| i.by != label), "drew the clipped label");
+            assert!(walk.items.iter().any(|i| i.by == scroll), "the frame itself draws");
         });
         out.textures_delta.clear();
     }
@@ -4267,6 +4432,38 @@ mod layout_tests {
         out.textures_delta.clear();
     }
 
+    /// A UIScale of 0 (a GUI tweened in from nothing) over a UISizeConstraint
+    /// left at its infinite MaxSize: infinity × 0 is NaN, which `clamp`
+    /// panicked on (issue #43). Everything under it is 0 × 0.
+    #[test]
+    fn size_constraint_under_zero_uiscale() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let popup = doc.dom.insert(page, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 60))));
+        doc.dom.insert(popup, InstanceBuilder::new("UIScale").with_property("Scale", 0.0f32));
+        let inner = doc.dom.insert(popup, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 40))));
+        doc.dom.insert(inner, InstanceBuilder::new("UISizeConstraint")
+            .with_property("MinSize", Vector2::new(10.0, 10.0)));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 120.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+            assert_eq!(b(popup).size, [0.0, 0.0]);
+            assert_eq!(b(inner).size, [0.0, 0.0]);
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn scrolling_frame_insets_gutter_and_direction() {
         let mut doc = Document::new_place();
@@ -4296,62 +4493,6 @@ mod layout_tests {
             assert_eq!(b(sf).window, Some([163.0, 100.0]));
             assert_eq!(b(child).pos, [17.0, 0.0]);
             assert_eq!(b(child).size, [163.0, 150.0]);
-        });
-        out.textures_delta.clear();
-    }
-
-    /// AutomaticCanvasSize: on the automatic axis the children's Scale
-    /// follows the frame, not the canvas it grows (three (1, 0.5) children
-    /// of a 100 px automatic-Y frame are 50 px each, the canvas 150 — not
-    /// 75 px in a canvas that then holds 225, and so on); an explicit
-    /// CanvasSize beyond the content is the scroll range but not the
-    /// children's basis either. Without AutomaticCanvasSize the canvas
-    /// stays the basis (`scrolling_frame_insets_gutter_and_direction`).
-    #[test]
-    fn automatic_canvas_children_scale_with_the_frame() {
-        let mut doc = Document::new_place();
-        let root = doc.dom.root_ref();
-        let parent = doc.dom.insert(root, InstanceBuilder::new("Frame"));
-        let mut frames = Vec::new();
-        for (canvas, auto) in [(0.0f32, 2u32), (400.0, 2), (400.0, 0)] {
-            let sf = doc.dom.insert(parent, InstanceBuilder::new("ScrollingFrame")
-                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
-                .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, canvas as i32)))
-                .with_property("ScrollBarThickness", 0i32)
-                .with_property("AutomaticCanvasSize", Enum::from_u32(auto)));
-            doc.dom.insert(sf, InstanceBuilder::new("UIListLayout"));
-            let kids: Vec<Ref> = (0..3)
-                .map(|_| doc.dom.insert(sf, InstanceBuilder::new("Frame")
-                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.5, 0)))))
-                .collect();
-            frames.push((sf, kids));
-        }
-        let ctx = egui::Context::default();
-        let mut gui = Gui::default();
-        let cam = Camera::default();
-        let mut store = AssetStore::default();
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 300.0));
-        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
-        let mut out = ctx.run_ui(Default::default(), |ui| {
-            let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
-            walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
-            let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
-            let (auto_sf, auto_kids) = &frames[0];
-            assert_eq!(b(*auto_sf).canvas, Some([100.0, 150.0]), "automatic Y holds three 50 px children");
-            for k in auto_kids {
-                assert_eq!(b(*k).size, [100.0, 50.0], "half the frame, not half the canvas");
-            }
-            let (big_sf, big_kids) = &frames[1];
-            assert_eq!(b(*big_sf).canvas, Some([100.0, 400.0]), "an explicit CanvasSize beyond the content");
-            for k in big_kids {
-                assert_eq!(b(*k).size, [100.0, 50.0], "still the frame's half");
-            }
-            let (plain_sf, plain_kids) = &frames[2];
-            assert_eq!(b(*plain_sf).canvas, Some([100.0, 400.0]));
-            for k in plain_kids {
-                assert_eq!(b(*k).size, [100.0, 200.0], "no AutomaticCanvasSize: half the canvas");
-            }
         });
         out.textures_delta.clear();
     }

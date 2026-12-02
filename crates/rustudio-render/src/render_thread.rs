@@ -1,12 +1,6 @@
-//! The render thread: Roblox's split of a frame's rendering between the
-//! render job and a render thread (local://threading-research.md A.2).
-//! `SurfaceController::RenderJob::stepDataModelJob` (0x1013f2bc4) runs
-//! `Render::renderStep`, then `FunctionMarshaller::Submit(scheduleRender)`
-//! hands the frame over ("TransferControlToRenderThread"); `scheduleRender`
-//! (0x1013f40d6) runs `RenderView::renderPrepare` (0x1051eb0fc: the scene
-//! walk and culling, under the DataModel lock) and then
-//! `RenderView::renderPerform` (0x1051ef2ca: GPU command encoding and
-//! submission) while the next jobs run, until "WaitForRenderThread".
+//! The render thread: splits a frame's rendering between prepare (scene walk,
+//! culling, and pass recording on the main thread) and perform (GPU command
+//! encoding and submission on a dedicated render thread).
 //!
 //! Here the main thread prepares: it culls, uploads and records the frame's
 //! passes. wgpu encodes the recorded passes into the driver's command
@@ -45,7 +39,7 @@ struct Thread {
 }
 
 static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
-    if std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
+    if cfg!(target_arch = "wasm32") || std::env::var("RUSTUDIO_RENDER_THREAD").is_ok_and(|v| v == "0") {
         return None;
     }
     // (the window's painter joins this thread before egui's paint)
@@ -55,7 +49,7 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {
-            let t0 = std::time::Instant::now();
+            let t0 = rustudio_core::time::Instant::now();
             let span = rustudio_core::profiler::scope("render_perform", rustudio_core::profiler::Cat::Render);
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
             drop(span);
@@ -180,13 +174,88 @@ pub fn wait() {
             rustudio_core::bench::add("render_thread_perform", ms, jobs);
         }
         if let Some(p) = panic {
-            std::panic::resume_unwind(p);
+            // (with its message: the render thread's own report went to that
+            // thread's output, which a test harness hands to whichever test
+            // first started the thread)
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
+            match msg {
+                Some(msg) => panic!("render thread: {msg}"),
+                None => std::panic::resume_unwind(p),
+            }
         }
     }
     let queue = HELD.lock().unwrap_or_else(|e| e.into_inner()).queue.clone();
     if let Some(queue) = queue {
         submit_with_held(&queue, Vec::new(), None);
     }
+}
+
+/// Worker threads that call into the GPU device off the render thread (the
+/// light grid's upload, pipeline builds, world-GUI mips). Each holds a
+/// [`GpuWork`] while it does; [`quiesce`] stops new ones and waits for the
+/// rest before the process exits, as `wait` does for the render thread: an
+/// exit tearing the driver down under a worker's `create_buffer` crashed the
+/// process (SIGSEGV in libnvidia-glcore under `GridUpload::of_build`).
+static WORKERS: Workers = Workers::new();
+
+struct Workers {
+    /// (workers holding the device, exiting)
+    state: Mutex<(usize, bool)>,
+    done: Condvar,
+}
+
+impl Workers {
+    const fn new() -> Self {
+        Workers { state: Mutex::new((0, false)), done: Condvar::new() }
+    }
+
+    fn enter(&'static self) -> Option<GpuWork> {
+        let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if w.1 {
+            return None;
+        }
+        w.0 += 1;
+        Some(GpuWork(self))
+    }
+
+    fn quiesce(&self, limit: std::time::Duration) -> bool {
+        let mut w = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        w.1 = true;
+        let until = rustudio_core::time::Instant::now() + limit;
+        while w.0 > 0 {
+            let left = until.saturating_duration_since(rustudio_core::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            w = self.done.wait_timeout(w, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        true
+    }
+}
+
+/// One worker's hold on the device; dropping it lets an exit proceed.
+pub struct GpuWork(&'static Workers);
+
+impl Drop for GpuWork {
+    fn drop(&mut self) {
+        let mut w = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        w.0 -= 1;
+        if w.0 == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+/// A hold for a worker about to use the device; None once the process is
+/// exiting, and the worker skips its GPU work.
+pub fn gpu_work() -> Option<GpuWork> {
+    WORKERS.enter()
+}
+
+/// Refuses new GPU work and waits, at most `limit`, for the workers holding
+/// the device. True when none is left.
+pub fn quiesce(limit: std::time::Duration) -> bool {
+    WORKERS.quiesce(limit)
 }
 
 #[cfg(test)]
@@ -205,5 +274,28 @@ mod tests {
         }
         super::wait();
         assert_eq!(*seen.lock().unwrap(), (0..50).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn quiesce_waits_for_a_worker_and_refuses_new_ones() {
+        static W: super::Workers = super::Workers::new();
+        let held = W.enter().expect("open before the exit");
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(held);
+        });
+        let t0 = std::time::Instant::now();
+        assert!(W.quiesce(std::time::Duration::from_secs(5)));
+        assert!(t0.elapsed() >= std::time::Duration::from_millis(40));
+        assert!(W.enter().is_none());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn quiesce_gives_up_on_a_stuck_worker() {
+        static W: super::Workers = super::Workers::new();
+        let held = W.enter().unwrap();
+        assert!(!W.quiesce(std::time::Duration::from_millis(20)));
+        drop(held);
     }
 }

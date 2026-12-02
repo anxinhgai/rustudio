@@ -38,7 +38,7 @@ pub fn note_window(wayland: Option<bool>) {
 }
 
 fn detect_locks() -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || cfg!(target_arch = "wasm32") {
         return true;
     }
     // Android: no cursor to lock or confine; a finger's travel must never

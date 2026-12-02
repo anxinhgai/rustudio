@@ -155,6 +155,10 @@ impl Gui {
                 .is_some_and(|i| i.class == "SurfaceGui" || i.class == "BillboardGui")
                 && ws.is_some_and(|w| d.is_ancestor(w, r))
         };
+        let is_humanoid = |d: &Document, r: Ref| {
+            d.dom.get_by_ref(r).is_some_and(|i| i.class == "Humanoid")
+                && ws.is_some_and(|w| d.is_ancestor(w, r))
+        };
         // Adornments under the LocalPlayer's PlayerGui come from the same
         // journal (scanning that subtree every frame was 4 ms in Place E); a new
         // PlayerGui (LocalPlayer set, respawn) is scanned once.
@@ -203,6 +207,19 @@ impl Gui {
                             self.world_roots.retain(|x| *x != r);
                             self.root_boxes.remove(&r);
                         }
+                        let keep_hum = is_humanoid(d, r);
+                        let has_hum = self.humanoid_roots_set.contains(&r);
+                        if keep_hum && !has_hum {
+                            self.humanoid_roots_set.insert(r);
+                            self.humanoid_roots.push(r);
+                        } else if !keep_hum && has_hum {
+                            self.humanoid_roots_set.remove(&r);
+                            self.humanoid_roots.retain(|x| *x != r);
+                        }
+                    }
+                    if !d.exists(t) {
+                        self.humanoid_roots.retain(|r| d.exists(*r));
+                        self.humanoid_roots_set.retain(|r| d.exists(*r));
                     }
                 }
             }
@@ -221,6 +238,16 @@ impl Gui {
                     None => Vec::new(),
                 };
                 self.world_roots_set = self.world_roots.iter().copied().collect();
+                self.humanoid_roots = match ws {
+                    Some(ws) => d
+                        .dom
+                        .descendants_of(ws)
+                        .filter(|i| i.class == "Humanoid")
+                        .map(|i| i.referent())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.humanoid_roots_set = self.humanoid_roots.iter().copied().collect();
                 self.adorn_roots = match ws {
                     Some(ws) => d
                         .dom
@@ -682,7 +709,10 @@ impl Gui {
             ppp,
         };
         let was = std::mem::replace(&mut self.cache_with, now);
-        if let Some(rs) = render_state {
+        // Skip speculative font-atlas prewarming on mobile wasm32: pre-allocating
+        // doubled atlas + mip textures burns 16-32 MB of GPU memory up front.
+        let skip_prewarm = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
             // Prepare the starting atlas and its first doubling. Larger
@@ -809,7 +839,6 @@ impl Gui {
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         self.vf_live.clear();
         self.hits.clear();
-        self.world_batches.clear();
         self.poll_images(ctx);
         self.cache_check(ctx, inp.doc, inp.render_state);
         let verify = debug_env(DebugEnv::Verify);
@@ -953,7 +982,9 @@ impl Gui {
                             let (target, canvas, abs_offset) = self.screen_root(rect, screen, si, inset);
                             roots.push(Root {
                                 on_top: true,
-                                layer: 2,
+                                // CoreGui ScreenGuis always render above PlayerGui ScreenGuis
+                                // regardless of DisplayOrder (e.g. CoreGui.PlayerList above game HUD).
+                                layer: 3,
                                 light: 1.0,
                                 order: num(d, g, "DisplayOrder", 0.0) as i64,
                                 dist: 0.0,
@@ -1719,7 +1750,6 @@ impl Gui {
                     button: h.button,
                     textbox: h.textbox,
                     sink: h.sink,
-                    active: h.active,
                     scrolling: h.scrolling,
                     page_layout: h.page_layout,
                     drag: h.drag,
@@ -1771,23 +1801,101 @@ impl Gui {
                 );
             }
         }
+        // Native Humanoid overhead nameplates and health bars (depth-tested
+        // 3D billboards anchored 1.5 studs above each character's Head).
+        if inp.roots == Roots::View && !self.humanoid_roots.is_empty() {
+            self.append_humanoid_billboards(
+                ctx,
+                &mut inp,
+                rect,
+                ppp_out,
+                &view_proj,
+                &view_proj_rz,
+                &mut world_parts,
+            );
+        }
         // The world SurfaceGuis' triangles, then every world root's in order.
+        // Reuse the previous frame's projected `world_batches` when the camera,
+        // atlas, and every SurfaceGui job are identical (common on still frames).
         {
-            let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
-            let mut done = surface_view.project_all(&surface_jobs);
-            for o in &done {
-                triangle_counts[1] += o.n_in;
-                triangle_counts[2] += o.n_out;
-            }
-            for part in world_parts {
-                let batches = match part {
-                    WorldPart::Batches(b) => b,
-                    WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
-                };
-                for b in batches {
-                    let Some(texture) = b.texture else { continue };
-                    rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+            let only_surface_jobs = !world_parts.is_empty()
+                && world_parts.iter().all(|p| matches!(p, WorldPart::Job(_)));
+            let cache_hash = if only_surface_jobs && !verify {
+                use std::hash::{Hash, Hasher};
+                let mut h = rustc_hash::FxHasher::default();
+                atlas.hash(&mut h);
+                for f in surface_view.view_proj.to_cols_array() { f.to_bits().hash(&mut h); }
+                for f in surface_view.view_proj_rz.to_cols_array() { f.to_bits().hash(&mut h); }
+                for f in surface_view.cam_pos.to_array() { f.to_bits().hash(&mut h); }
+                for f in [rect.min.x, rect.min.y, rect.max.x, rect.max.y, ppp_out] { f.to_bits().hash(&mut h); }
+                surface_jobs.len().hash(&mut h);
+                for j in &surface_jobs {
+                    for f in j.tl.to_array().into_iter().chain(j.tr.to_array()).chain(j.bl.to_array()).chain(j.canvas).chain([j.light]) {
+                        f.to_bits().hash(&mut h);
+                    }
+                    j.items.len().hash(&mut h);
+                    for (b, m) in &j.items {
+                        for f in [b.min.x, b.min.y, b.max.x, b.max.y] { f.to_bits().hash(&mut h); }
+                        (Arc::as_ptr(m) as usize).hash(&mut h);
+                        m.vertices.len().hash(&mut h);
+                        m.indices.len().hash(&mut h);
+                    }
                 }
+                Some(h.finish())
+            } else {
+                None
+            };
+            if let (Some(h), Some((prev_h, prev_in, prev_out))) = (cache_hash, self.world_batches_key) {
+                if h == prev_h {
+                    triangle_counts[1] += prev_in;
+                    triangle_counts[2] += prev_out;
+                } else {
+                    self.world_batches.clear();
+                    let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
+                    let mut done = surface_view.project_all(&surface_jobs);
+                    let mut n_in = 0u64;
+                    let mut n_out = 0u64;
+                    for o in &done {
+                        n_in += o.n_in;
+                        n_out += o.n_out;
+                    }
+                    triangle_counts[1] += n_in;
+                    triangle_counts[2] += n_out;
+                    for part in world_parts {
+                        let batches = match part {
+                            WorldPart::Batches(b) => b,
+                            WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
+                        };
+                        for b in batches {
+                            let Some(texture) = b.texture else { continue };
+                            rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                        }
+                    }
+                    self.world_batches_key = Some((h, n_in, n_out));
+                }
+            } else {
+                self.world_batches.clear();
+                let _p = (!surface_jobs.is_empty()).then(|| rustudio_core::bench::scope("gui_project_surfaces"));
+                let mut done = surface_view.project_all(&surface_jobs);
+                let mut n_in = 0u64;
+                let mut n_out = 0u64;
+                for o in &done {
+                    n_in += o.n_in;
+                    n_out += o.n_out;
+                }
+                triangle_counts[1] += n_in;
+                triangle_counts[2] += n_out;
+                for part in world_parts {
+                    let batches = match part {
+                        WorldPart::Batches(b) => b,
+                        WorldPart::Job(i) => std::mem::take(&mut done[i].batches),
+                    };
+                    for b in batches {
+                        let Some(texture) = b.texture else { continue };
+                        rustudio_render::world_gui::push(&mut self.world_batches, texture, b.vertices, &b.indices);
+                    }
+                }
+                self.world_batches_key = cache_hash.map(|h| (h, n_in, n_out));
             }
         }
         // (RUSTUDIO_GUI_BATCH_HASH: print a hash of the frame's world GUI
@@ -1917,224 +2025,271 @@ impl Gui {
         self.events.push(GuiEvent::Fire(t.r, "InputEnded", vec![GuiArg::Input { button: 1, began: false, x, y }]));
     }
 
-    /// Fingers on the game's GUIs (the input layer's game fingers,
-    /// src/touch_input.rs; the mouse path in `input` never sees them).
-    /// Each finger is one InputObject (UserInputType.Touch) for its life:
-    /// what is under it hears InputBegan / InputChanged / InputEnded with
-    /// it and MouseEnter / MouseMoved / MouseLeave as it would the mouse;
-    /// a button it lands on MouseButton1Down, and the lift on that button
-    /// MouseButton1Up, MouseButton1Click and Activated (Roblox: Activated
-    /// only when the button is Active; an Active = false button clicks but
-    /// doesn't take the finger from the world or the input actions, which
-    /// the PlayerModule's thumbstick frame relies on). A quick, still
-    /// finger is a TouchTap on what it touched. Returns each event for
-    /// UserInputService and the input action system (play.rs), in order.
-    pub fn touch_input(&mut self, touches: &[GuiTouch], rect: Rect) -> Vec<TouchOut> {
-        use crate::gui::{TouchFinger, TouchState};
+    /// Real multi-touch input (simultaneous fingers on phones / tablets):
+    /// each finger independently hit-tests GUI objects and fires Touch
+    /// InputObjects + button/TextBox activation, returning `(touch_id, hit_gui)`.
+    pub fn input_touches(
+        &mut self,
+        ctx: &egui::Context,
+        rect: Rect,
+        touches: &[(u32, u8, Pos2)],
+    ) -> Vec<(u32, bool)> {
+        let map = self.pointer_map;
+        let bounds = self.device.map_or(rect, |f| f.screen);
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
-        let mut out = Vec::with_capacity(touches.len());
-        for t in touches {
-            let (x, y) = gui_xy(t.pos);
-            let under: Vec<Hit> = self
-                .hits
+        let mut results = Vec::with_capacity(touches.len());
+        let mut any_sink = false;
+        for &(id, phase, raw_pos) in touches {
+            let p = map.map_or(raw_pos, |m| m * raw_pos);
+            let in_bounds = bounds.contains(p);
+            let under: Vec<Hit> = if in_bounds {
+                self.hits
+                    .iter()
+                    .filter(|h| {
+                        point_in_quad(&h.quad, p) && h.clip.is_none_or(|c| point_in_quad(&c, p))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let top = under.iter().rev().find(|h| h.sink).cloned();
+            let top_scroll = under
                 .iter()
-                .filter(|h| point_in_quad(&h.quad, t.pos) && h.clip.is_none_or(|c| point_in_quad(&c, t.pos)))
-                .cloned()
-                .collect();
-            let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
-            let input = |state: TouchState, dx: f32, dy: f32| GuiArg::Touch { id: t.id, state, x, y, dx, dy };
-            match t.state {
-                TouchState::Begin => {
-                    let top = under.iter().rev().find(|h| h.textbox || h.active).cloned();
-                    // A finger anywhere else ends text editing.
-                    if let Some(f) = self.focus.filter(|f| top.as_ref().is_none_or(|t| t.r != *f)) {
+                .rev()
+                .find(|h| {
+                    h.scrolling
+                        && self.layout.get(&h.r).is_none_or(|b| {
+                            let win = b.window.unwrap_or(b.size);
+                            b.canvas.is_none_or(|c| c[0] > win[0] + 1.0 || c[1] > win[1] + 1.0)
+                        })
+                })
+                .or_else(|| under.iter().rev().find(|h| h.scrolling))
+                .cloned();
+            // Stop GUI input dispatch at the topmost sinking/scrolling element so overlays
+            // (e.g., Roblox SettingsHub, modal frames, ScrollingFrames) never leak touches
+            // through to TouchGui / DynamicThumbstick underneath.
+            let sink_start = under
+                .iter()
+                .rposition(|h| h.sink || h.scrolling)
+                .unwrap_or(0);
+            let visible_under = &under[sink_start..];
+            let (x, y) = gui_xy(p);
+            let input = GuiArg::Touch {
+                id,
+                state: phase,
+                x,
+                y,
+            };
+            match phase {
+                0 => {
+                    // Began
+                    let mut thumb_grab = false;
+                    if let Some(sf) = &top_scroll {
+                        let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                        let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
+                        let mode = if let Some(b) = self.layout.get(&sf.r) {
+                            let win = b.window.unwrap_or(b.size);
+                            let canvas = b.canvas.unwrap_or(win);
+                            if canvas[1] > win[1] + 1.0 && p.x >= max_x - 24.0 {
+                                thumb_grab = true;
+                                TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
+                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - 24.0 {
+                                thumb_grab = true;
+                                TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
+                            } else {
+                                TouchScrollMode::Content
+                            }
+                        } else {
+                            TouchScrollMode::Content
+                        };
+                        self.touch_scroll.insert(
+                            id,
+                            TouchScroll {
+                                sf: sf.r,
+                                start: p,
+                                last: p,
+                                dragging: thumb_grab,
+                                mode,
+                            },
+                        );
+                    }
+                    let hit_sink = top.is_some() || top_scroll.is_some();
+                    any_sink |= hit_sink;
+                    if let Some(f) = self
+                        .focus
+                        .filter(|f| top.as_ref().is_none_or(|t| t.r != *f))
+                    {
                         let mut sh = super::share();
                         sh.focus_events.push((f, false, false, Some((1, x, y))));
                         sh.focus = None;
+                        sh.tb_cursor.insert(f, -1);
+                        sh.tb_sel.insert(f, -1);
                         self.focus = None;
+                        self.tb_cursor = -1;
+                        self.tb_sel = -1;
+                        self.tb_selecting = None;
+                        self.tb_held_key = None;
                     }
-                    for h in &under {
-                        self.events.push(GuiEvent::Fire(h.r, "MouseEnter", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                        self.events.push(GuiEvent::Fire(h.r, "InputBegan", vec![input(TouchState::Begin, 0.0, 0.0)]));
+                    for h in visible_under {
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputBegan", vec![input.clone()]));
                     }
-                    let mut pressed = None;
-                    if let Some(top) = &top {
-                        if top.button {
-                            self.events.push(GuiEvent::Fire(top.r, "MouseButton1Down", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                            pressed = Some(top.r);
-                            super::share().pressed = Some(top.r);
-                        }
-                        if top.textbox && self.focus != Some(top.r) {
-                            self.focus = Some(top.r);
-                            let mut sh = super::share();
-                            sh.focus_events.push((top.r, true, false, Some((1, x, y))));
-                            sh.focus = Some(top.r);
-                        }
-                    }
-                    let began_on: Vec<Ref> = under.iter().filter(|h| h.button).map(|h| h.r).collect();
-                    // A finger landing on a draggable object (Draggable, or
-                    // a UIDragDetector) that nothing in front of it took
-                    // drags it, as a left press does (`input`): the drag is
-                    // the GUI's (the camera doesn't turn with it), and a
-                    // ScrollingFrame behind it doesn't scroll.
-                    let top_i = under.iter().rposition(|h| h.sink);
-                    // (a ScrollingFrame drawn over it takes the finger to
-                    // scroll instead; a draggable ScrollingFrame drags)
-                    let scroll_top = under.iter().rposition(|h| h.scrolling);
-                    let drag_i = under
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(i, h)| h.drag && top_i.is_none_or(|t| *i >= t) && scroll_top.is_none_or(|s| *i >= s))
-                        .map(|(i, _)| i);
-                    let drag = drag_i.map(|i| under[i].r);
-                    if let Some(d) = drag {
-                        super::share().drags.push((d, 0, x, y, true));
-                    }
-                    let sunk = top.is_some() || drag.is_some();
-                    // The top ScrollingFrame under it scrolls with it (as on
-                    // a phone; whether the camera turns too stays with
-                    // Active, like Roblox: a frame with Active off lets the
-                    // finger through to the camera while it scrolls).
-                    let scroll = under
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .find(|(i, h)| h.scrolling && drag_i.is_none_or(|di| *i > di))
-                        .map(|(_, h)| h.r);
-                    if let Some(sf) = scroll {
-                        // (a finger landing stops the canvas gliding)
-                        self.events.push(GuiEvent::ScrollDrag(sf, [0.0, 0.0]));
-                    }
-                    let now_t = std::time::Instant::now();
-                    self.touch_fingers.insert(
-                        t.id,
-                        TouchFinger {
-                            x,
-                            y,
-                            start: (x, y),
-                            since: now_t,
-                            sunk,
-                            pressed,
-                            under: now,
-                            began_on: began_on.clone(),
-                            scroll,
-                            scrolled: false,
-                            drag,
-                            speed: (0.0, 0.0),
-                            moved_at: now_t,
-                        },
-                    );
-                    out.push(TouchOut { id: t.id, state: t.state, x, y, dx: 0.0, dy: 0.0, sunk, began_on });
-                }
-                TouchState::Change => {
-                    let Some(f) = self.touch_fingers.get_mut(&t.id) else { continue };
-                    let (dx, dy) = (x - f.x, y - f.y);
-                    f.x = x;
-                    f.y = y;
-                    if let Some(d) = f.drag {
-                        if dx != 0.0 || dy != 0.0 {
-                            super::share().drags.push((d, 1, x, y, true));
-                        }
-                    }
-                    if let Some(sf) = f.scroll {
-                        // The canvas moves against the finger, by the
-                        // finger's own pixels (direction-limited where it
-                        // is applied: ScrollingDirection).
-                        if dx != 0.0 || dy != 0.0 {
-                            self.events.push(GuiEvent::ScrollDrag(sf, [-dx, -dy]));
-                        }
-                        let far = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt();
-                        if far > mech::TOUCH_TAP_SLOP_PX {
-                            f.scrolled = true;
-                        }
-                        // Its speed: the last move over its time, blended
-                        // with what came before (a flick is the last few
-                        // moves; a finger that stopped before lifting
-                        // flings nothing).
-                        let now_t = std::time::Instant::now();
-                        let dt = now_t.duration_since(f.moved_at).as_secs_f32().max(1.0 / 240.0);
-                        let (vx, vy) = (dx / dt, dy / dt);
-                        let k = mech::GUI_TOUCH_FLING_BLEND;
-                        f.speed = (f.speed.0 + (vx - f.speed.0) * k, f.speed.1 + (vy - f.speed.1) * k);
-                        f.moved_at = now_t;
-                    }
-                    for h in &under {
-                        if f.under.contains(&h.r) {
-                            self.events.push(GuiEvent::Fire(h.r, "MouseMoved", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                            self.events.push(GuiEvent::Fire(h.r, "InputChanged", vec![input(TouchState::Change, dx, dy)]));
-                        } else {
-                            self.events.push(GuiEvent::Fire(h.r, "MouseEnter", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                        }
-                    }
-                    for r in f.under.difference(&now) {
-                        self.events.push(GuiEvent::Fire(*r, "MouseLeave", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                    }
-                    f.under = now;
-                    let (sunk, began_on) = (f.sunk, f.began_on.clone());
-                    out.push(TouchOut { id: t.id, state: t.state, x, y, dx, dy, sunk, began_on });
-                }
-                TouchState::End | TouchState::Cancel => {
-                    let Some(f) = self.touch_fingers.remove(&t.id) else { continue };
-                    let (dx, dy) = (x - f.x, y - f.y);
-                    if let Some(d) = f.drag {
-                        super::share().drags.push((d, 2, x, y, true));
-                    }
-                    for h in &under {
-                        self.events.push(GuiEvent::Fire(h.r, "InputEnded", vec![input(t.state, dx, dy)]));
-                    }
-                    // Lifted from a ScrollingFrame it dragged: the canvas
-                    // keeps its speed and slows down, unless the finger had
-                    // stopped (its last move is older than a frame or two).
-                    if let (Some(sf), true) = (f.scroll, f.scrolled) {
-                        let fresh = f.moved_at.elapsed() <= std::time::Duration::from_millis(mech::GUI_TOUCH_FLING_HOLD_MS);
-                        let (vx, vy) = if fresh { f.speed } else { (0.0, 0.0) };
-                        if vx.abs() + vy.abs() > mech::GUI_TOUCH_FLING_MIN_PX_S {
-                            self.events.push(GuiEvent::Fling(sf, [-vx, -vy]));
-                        }
-                    }
-                    if let Some(pr) = f.pressed {
-                        if super::share().pressed == Some(pr) {
-                            super::share().pressed = None;
-                        }
-                        if t.state == TouchState::End {
-                            if let Some(h) = self.hits.iter().find(|h| h.r == pr && h.button).cloned() {
-                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Up", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
-                                let top = under.iter().rev().find(|h| h.textbox || h.active);
-                                // (a finger that scrolled the list the button
-                                // is in was scrolling, not clicking)
-                                if top.is_some_and(|t| t.r == pr) && !f.scrolled {
-                                    self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
-                                    if h.active {
-                                        self.events.push(GuiEvent::Fire(pr, "Activated", vec![input(TouchState::End, dx, dy), GuiArg::Num(1.0)]));
-                                    }
-                                    self.last_click = Some(pr);
+                    if !thumb_grab {
+                        if let Some(t) = &top {
+                            self.touch_pressed.insert(id, (t.r, t.button));
+                            super::share().pressed = Some(t.r);
+                            self.events.push(GuiEvent::GuiStateChanged(t.r));
+                            if t.button {
+                                self.events.push(GuiEvent::Fire(
+                                    t.r,
+                                    "MouseButton1Down",
+                                    vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                                ));
+                            }
+                            if t.textbox {
+                                let now_s = ui_time(ctx);
+                                let click_pos = self.textbox_pos_from_screen(t.r, p);
+                                self.tb_blink = now_s;
+                                if self.focus != Some(t.r) {
+                                    self.focus = Some(t.r);
+                                    let pos = click_pos.unwrap_or(1);
+                                    self.tb_cursor = pos as i32;
+                                    self.tb_sel = -1;
+                                    self.tb_held_key = None;
+                                    let mut sh = super::share();
+                                    sh.tb_focus_click = click_pos.map(|cp| (t.r, cp));
+                                    sh.focus_events.push((t.r, true, false, Some((1, x, y))));
+                                    sh.focus = Some(t.r);
+                                    sh.tb_cursor.insert(t.r, self.tb_cursor);
+                                    sh.tb_sel.insert(t.r, -1);
                                 }
                             }
                         }
                     }
-                    // A quick, still finger: GuiObject.TouchTap(touchPositions).
-                    let still = ((x - f.start.0).powi(2) + (y - f.start.1).powi(2)).sqrt() <= mech::TOUCH_TAP_SLOP_PX;
-                    if t.state == TouchState::End && still && f.since.elapsed() <= std::time::Duration::from_millis(mech::TOUCH_TAP_MS) {
-                        for h in &under {
-                            self.events.push(GuiEvent::Fire(h.r, "TouchTap", vec![GuiArg::Points(vec![(x, y)])]));
+                    results.push((id, hit_sink));
+                }
+                1 => {
+                    // Moved
+                    let mut scroll_delta: Option<(Ref, [f32; 2])> = None;
+                    let mut cancel_press = false;
+                    let mut scrolling_now = false;
+                    if let Some(ts) = self.touch_scroll.get_mut(&id) {
+                        scrolling_now = true;
+                        let step = p - ts.last;
+                        match ts.mode {
+                            TouchScrollMode::ThumbY(ratio) => {
+                                if step.y.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [0.0, step.y * ratio]));
+                                }
+                                ts.dragging = true;
+                            }
+                            TouchScrollMode::ThumbX(ratio) => {
+                                if step.x.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [step.x * ratio, 0.0]));
+                                }
+                                ts.dragging = true;
+                            }
+                            TouchScrollMode::Content => {
+                                if !ts.dragging {
+                                    let total = p - ts.start;
+                                    if total.length() >= 6.0 {
+                                        ts.dragging = true;
+                                        cancel_press = true;
+                                        scroll_delta = Some((ts.sf, [-total.x, -total.y]));
+                                    }
+                                } else if step.x.abs() > 0.01 || step.y.abs() > 0.01 {
+                                    scroll_delta = Some((ts.sf, [-step.x, -step.y]));
+                                }
+                            }
+                        }
+                        ts.last = p;
+                    }
+                    if cancel_press {
+                        if let Some((pr, _)) = self.touch_pressed.remove(&id) {
+                            if self.touch_pressed.is_empty() {
+                                super::share().pressed = None;
+                            }
+                            self.events.push(GuiEvent::GuiStateChanged(pr));
+                            self.events.push(GuiEvent::Fire(
+                                pr,
+                                "InputEnded",
+                                vec![GuiArg::Touch { id, state: 2, x, y }],
+                            ));
                         }
                     }
-                    for r in f.under.union(&now) {
-                        self.events.push(GuiEvent::Fire(*r, "MouseLeave", vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)]));
+                    if let Some((sf, d)) = scroll_delta {
+                        self.events.push(GuiEvent::TouchScroll(sf, d));
                     }
-                    out.push(TouchOut { id: t.id, state: t.state, x, y, dx, dy, sunk: f.sunk, began_on: f.began_on });
+                    let pressed_r = self.touch_pressed.get(&id).map(|&(r, _)| r);
+                    let hit_sink = pressed_r.is_some() || top.is_some() || scrolling_now;
+                    any_sink |= hit_sink;
+                    let mut fired_pressed = false;
+                    for h in visible_under {
+                        if Some(h.r) == pressed_r {
+                            fired_pressed = true;
+                        }
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputChanged", vec![input.clone()]));
+                    }
+                    if let Some(pr) = pressed_r {
+                        if !fired_pressed {
+                            self.events
+                                .push(GuiEvent::Fire(pr, "InputChanged", vec![input.clone()]));
+                        }
+                    }
+                    results.push((id, hit_sink));
+                }
+                _ => {
+                    // Ended / Cancelled
+                    let scroll_entry = self.touch_scroll.remove(&id);
+                    let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
+                    let pressed_entry = self.touch_pressed.remove(&id);
+                    let pressed_r = pressed_entry.map(|(r, _)| r);
+                    let pressed_is_button = pressed_entry.is_some_and(|(_, b)| b);
+                    let hit_sink = pressed_r.is_some() || top.is_some() || scroll_entry.is_some();
+                    any_sink |= hit_sink;
+                    let mut fired_pressed = false;
+                    for h in visible_under {
+                        if Some(h.r) == pressed_r {
+                            fired_pressed = true;
+                        }
+                        self.events
+                            .push(GuiEvent::Fire(h.r, "InputEnded", vec![input.clone()]));
+                    }
+                    if let Some(pr) = pressed_r {
+                        if !fired_pressed {
+                            self.events
+                                .push(GuiEvent::Fire(pr, "InputEnded", vec![input.clone()]));
+                        }
+                        if self.touch_pressed.is_empty() {
+                            super::share().pressed = None;
+                        }
+                        self.events.push(GuiEvent::GuiStateChanged(pr));
+                        if !was_scrolling && (pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button)) {
+                            self.events.push(GuiEvent::Fire(
+                                pr,
+                                "MouseButton1Up",
+                                vec![GuiArg::Num(x as f64), GuiArg::Num(y as f64)],
+                            ));
+                            if top.as_ref().is_some_and(|t| t.r == pr) {
+                                self.events.push(GuiEvent::Fire(pr, "MouseButton1Click", vec![]));
+                                self.events.push(GuiEvent::Fire(
+                                    pr,
+                                    "Activated",
+                                    vec![input.clone(), GuiArg::Num(1.0)],
+                                ));
+                                self.last_click = Some(pr);
+                            }
+                        }
+                    }
+                    results.push((id, hit_sink));
                 }
             }
         }
-        out
-    }
-
-    /// Whether a finger is on the GUI (the mouse path leaves the pressed
-    /// button to it then).
-    pub fn touch_down(&self) -> bool {
-        !self.touch_fingers.is_empty()
+        self.last_over_sink = any_sink || !self.touch_pressed.is_empty() || !self.touch_scroll.is_empty();
+        results
     }
 
     pub fn input(&mut self, ctx: &egui::Context, resp: &egui::Response, rect: Rect) -> bool {
@@ -2161,11 +2316,11 @@ impl Gui {
             });
             // The finger's InputObject in place of the mouse's (Activated's
             // too: buttons read its UserInputType), the other arguments kept.
-            let touch = |state: TouchState| {
+            let touch = |state: u8| {
                 let args = args
                     .iter()
                     .map(|a| match a {
-                        GuiArg::Input { x, y, .. } => GuiArg::Touch { id: id as u64, state, x: *x, y: *y, dx: 0.0, dy: 0.0 },
+                        GuiArg::Input { x, y, .. } => GuiArg::Touch { id, state, x: *x, y: *y },
                         other => other.clone(),
                     })
                     .collect();
@@ -2174,10 +2329,10 @@ impl Gui {
             let keep = match (input, *name) {
                 (None, "MouseButton2Down" | "MouseButton2Up" | "MouseButton2Click" | "MouseWheelForward" | "MouseWheelBackward") => None,
                 (None, _) => Some(ev.clone()),
-                (Some((1, _)), "InputBegan") => touch(TouchState::Begin),
-                (Some((1, _)), "InputChanged") => touch(TouchState::Change),
-                (Some((1, began)), _) => touch(if began { TouchState::Begin } else { TouchState::End }),
-                (Some((0, _)), "InputChanged") => touch(TouchState::Change),
+                (Some((1, _)), "InputBegan") => touch(0),
+                (Some((1, _)), "InputChanged") => touch(1),
+                (Some((1, began)), _) => touch(if began { 0 } else { 2 }),
+                (Some((0, _)), "InputChanged") => touch(1),
                 _ => None,
             };
             self.events.extend(keep);
@@ -2191,7 +2346,9 @@ impl Gui {
         let touching = self.touch_id.is_none()
             || ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released() || i.pointer.primary_pressed());
         let bounds = self.device.map_or(rect, |f| f.screen);
-        let pointer = self.pointer_override.or(resp.hover_pos())
+        let pointer = self.pointer_override
+            .or(resp.hover_pos())
+            .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
         let under: Vec<Hit> = match pointer {
@@ -2218,8 +2375,7 @@ impl Gui {
         let plugin = self.input_inset.is_some();
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
-        let delta = ctx.input(|i| i.pointer.delta());
-        let moved = delta != egui::Vec2::ZERO;
+        let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
         if let Some(p) = pointer {
             let (x, y) = gui_xy(p);
             for h in &under {
@@ -2244,7 +2400,7 @@ impl Gui {
                     self.events.push(GuiEvent::Fire(
                         h.r,
                         "InputChanged",
-                        vec![GuiArg::InputMove { x, y, dx: delta.x, dy: delta.y }],
+                        vec![GuiArg::Input { button: 0, began: false, x, y }],
                     ));
                 }
             }
@@ -2253,7 +2409,7 @@ impl Gui {
         if moved {
             if let (Some(d), Some(p)) = (self.dragging, pointer) {
                 let (x, y) = gui_xy(p);
-                super::share().drags.push((d, 1, x, y, false));
+                super::share().drags.push((d, 1, x, y));
             }
             if let (Some(tb), Some(p)) = (self.tb_selecting, pointer) {
                 if self.focus == Some(tb) && ctx.input(|i| i.pointer.primary_down()) {
@@ -2350,14 +2506,6 @@ impl Gui {
                 y,
             };
             if pressed {
-                if std::env::var_os("RUSTUDIO_GUI_TRACE").is_some() {
-                    let q = |h: &Hit| format!("{:?}{} {:.0},{:.0} {:.0}x{:.0}", h.r, if h.textbox { " textbox" } else if h.button { " button" } else { "" }, h.quad[0].x, h.quad[0].y, h.quad[2].x - h.quad[0].x, h.quad[2].y - h.quad[0].y);
-                    eprintln!(
-                        "[gui] press {b} at {x:.0},{y:.0}: top {:?}; sinks under: [{}]",
-                        top.as_ref().map(q),
-                        under.iter().filter(|h| h.sink).map(q).collect::<Vec<_>>().join("; ")
-                    );
-                }
                 // Clicking anywhere else ends text editing.
                 if let Some(f) = self
                     .focus
@@ -2392,7 +2540,7 @@ impl Gui {
                         .map(|(_, h)| h.r);
                     if let Some(d) = drag {
                         self.dragging = Some(d);
-                        super::share().drags.push((d, 0, x, y, false));
+                        super::share().drags.push((d, 0, x, y));
                         took = true;
                     }
                 }
@@ -2477,7 +2625,7 @@ impl Gui {
                 if b == 1 {
                     self.tb_selecting = None;
                     if let Some(d) = self.dragging.take() {
-                        super::share().drags.push((d, 2, x, y, false));
+                        super::share().drags.push((d, 2, x, y));
                     }
                 }
                 for h in &under {
@@ -2692,13 +2840,7 @@ impl Gui {
         if self.swallow.as_ref().is_some_and(|(_, at)| now - *at >= WINDOW) {
             self.swallow = None;
         }
-        let Some(f) = self.focus else {
-            let mut sh = super::share();
-            sh.tb_live = None;
-            sh.tb_ime.clear();
-            sh.tb_ime_sel = None;
-            return false;
-        };
+        let Some(f) = self.focus else { return false };
         if !doc.exists(f) || in_hidden_core(f) {
             self.focus = None;
             self.tb_cursor = -1;
@@ -2709,9 +2851,6 @@ impl Gui {
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
-            sh.tb_live = None;
-            sh.tb_ime.clear();
-            sh.tb_ime_sel = None;
             return false;
         }
         // Keep live cursor valid against the document's current Text.
@@ -2780,46 +2919,6 @@ impl Gui {
         };
 
         let mut actions: Vec<textbox::EditAction> = Vec::new();
-        // The soft keyboard's editor (Android, src/android/ime.rs): its
-        // replacements, code points [a, b) becoming a string, as a
-        // selection and a typing of the string; where it put the selection.
-        let (ime_ops, ime_sel) = {
-            let mut sh = super::share();
-            (std::mem::take(&mut sh.tb_ime), sh.tb_ime_sel.take())
-        };
-        let byte_of = |text: &str, cp: usize| -> usize {
-            text.char_indices().nth(cp).map_or(text.len(), |(b, _)| b)
-        };
-        let mut live = state.text.clone();
-        for (a, b, text) in ime_ops {
-            let (a, b) = (a.min(b), a.max(b));
-            let (ab, bb) = (byte_of(&live, a), byte_of(&live, b));
-            actions.push(textbox::EditAction::ClickAt { pos: ab + 1, shift: false });
-            if bb > ab {
-                actions.push(textbox::EditAction::ClickAt { pos: bb + 1, shift: true });
-            }
-            if text == "\n" && !multi_line {
-                actions.push(textbox::EditAction::Enter);
-            } else if text.is_empty() {
-                if bb > ab {
-                    actions.push(textbox::EditAction::Backspace { word: false });
-                }
-            } else {
-                actions.push(textbox::EditAction::InsertText(text.clone()));
-            }
-            // (the next replacement's positions are in the text as it is
-            // after this one, when the field is editable)
-            if editable {
-                live.replace_range(ab..bb, &text);
-            }
-        }
-        if let Some((a, b)) = ime_sel {
-            let (ab, bb) = (byte_of(&live, a.min(b)), byte_of(&live, a.max(b)));
-            actions.push(textbox::EditAction::ClickAt { pos: ab + 1, shift: false });
-            if bb > ab {
-                actions.push(textbox::EditAction::ClickAt { pos: bb + 1, shift: true });
-            }
-        }
         for e in &raw_events {
             match e {
                 egui::Event::Copy => actions.push(textbox::EditAction::Copy),
@@ -2912,14 +3011,11 @@ impl Gui {
             sh.focus = None;
             sh.tb_cursor.insert(f, -1);
             sh.tb_sel.insert(f, -1);
-            sh.tb_live = None;
             self.focus = None;
             self.tb_cursor = -1;
             self.tb_sel = -1;
             self.tb_selecting = None;
             self.tb_held_key = None;
-        } else {
-            super::share().tb_live = Some((state.text, state.cursor, state.selection_start, multi_line));
         }
         true
     }
@@ -3097,6 +3193,307 @@ impl Gui {
         let h = self.hits.iter().find(|h| h.r == r)?;
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
+
+    /// Native Roblox Humanoid overhead nameplates and health bars, rendered as
+    /// depth-tested 3D billboards anchored 1.5 studs above each character Head.
+    #[allow(clippy::too_many_arguments)]
+    fn append_humanoid_billboards(
+        &mut self,
+        ctx: &egui::Context,
+        inp: &mut DrawIn<'_>,
+        rect: Rect,
+        ppp_out: f32,
+        view_proj: &glam::Mat4,
+        view_proj_rz: &glam::Mat4,
+        world_parts: &mut Vec<WorldPart>,
+    ) {
+        let d = inp.doc;
+        let root = d.dom.root_ref();
+        let players_svc = d.find_child(root, "Players");
+        let local_char = if inp.playing {
+            players_svc.and_then(|ps| match d.prop(ps, "LocalPlayer") {
+                Some(Variant::Ref(lp)) if d.exists(lp) => match d.prop(lp, "Character") {
+                    Some(Variant::Ref(ch)) if d.exists(ch) => Some(ch),
+                    _ => None,
+                },
+                _ => None,
+            })
+        } else {
+            None
+        };
+        let find_head = |model: Ref| -> Option<Ref> {
+            children(d, model).into_iter().find(|&c| {
+                d.dom
+                    .get_by_ref(c)
+                    .is_some_and(|i| i.name == "Head" && doc::is_a(&i.class, "BasePart"))
+            })
+        };
+        let local_hum = local_char.and_then(|ch| child_of_class(d, ch, "Humanoid"));
+        let local_head_pos = local_char
+            .and_then(find_head)
+            .and_then(|h| match d.prop(h, "CFrame") {
+                Some(Variant::CFrame(cf)) => Some(Vec3::new(cf.position.x, cf.position.y, cf.position.z)),
+                _ => None,
+            });
+        // Map Character Ref -> Team color [f32; 3] for non-neutral Players.
+        let mut char_team_colors: Vec<(Ref, [f32; 3])> = Vec::new();
+        if let Some(ps) = players_svc {
+            for p in children(d, ps) {
+                if d.class_of(p).as_deref() != Some("Player") {
+                    continue;
+                }
+                if boolp(d, p, "Neutral", true) {
+                    continue;
+                }
+                let Some(Variant::Ref(ch)) = d.prop(p, "Character") else { continue };
+                if !d.exists(ch) {
+                    continue;
+                }
+                if let Some(Variant::BrickColor(bc)) = d.prop(p, "TeamColor") {
+                    let c = bc.to_color3uint8();
+                    char_team_colors.push((ch, [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0]));
+                }
+            }
+        }
+        let fade_alpha = |dist: f32, max_d: f32| -> f32 {
+            if max_d <= 0.0 || !max_d.is_finite() || dist >= max_d {
+                0.0
+            } else if dist <= 0.9 * max_d {
+                1.0
+            } else {
+                ((max_d - dist) / (0.1 * max_d)).clamp(0.0, 1.0)
+            }
+        };
+        struct Entry {
+            cam_dist: f32,
+            anchor: Vec3,
+            center: Pos2,
+            font_size: f32,
+            name: String,
+            name_color: [f32; 3],
+            name_alpha: f32,
+            health_frac: Option<f32>,
+            health_alpha: f32,
+        }
+        let mut entries: Vec<Entry> = Vec::new();
+        for &hum in &self.humanoid_roots {
+            let Some(hinst) = d.dom.get_by_ref(hum) else { continue };
+            let model = hinst.parent();
+            if !d.exists(model) || d.class_of(model).as_deref() != Some("Model") {
+                continue;
+            }
+            if local_char == Some(model) {
+                continue;
+            }
+            // DisplayDistanceType: 0 = Viewer, 1 = Subject, 2 = None.
+            let ddt = enum_u32(d.prop(hum, "DisplayDistanceType")).unwrap_or(0);
+            if ddt == 2 {
+                continue;
+            }
+            let Some(head) = find_head(model) else {
+                continue;
+            };
+            if num(d, head, "Transparency", 0.0) > 0.99 {
+                continue;
+            }
+            let Some(Variant::CFrame(hcf)) = d.prop(head, "CFrame") else { continue };
+            let anchor = Vec3::new(hcf.position.x, hcf.position.y + 1.5, hcf.position.z);
+            let cam_dist = (anchor - inp.cam.pos).length();
+            let eval_dist = local_head_pos.map_or(cam_dist, |lh| (anchor - lh).length());
+            let (name_max, health_max) = if ddt == 1 {
+                (
+                    num(d, hum, "NameDisplayDistance", 100.0),
+                    num(d, hum, "HealthDisplayDistance", 100.0),
+                )
+            } else {
+                (
+                    local_hum.map_or(100.0, |lh| num(d, lh, "NameDisplayDistance", 100.0)),
+                    local_hum.map_or(100.0, |lh| num(d, lh, "HealthDisplayDistance", 100.0)),
+                )
+            };
+            if eval_dist >= name_max && eval_dist >= health_max {
+                continue;
+            }
+            let name_alpha = fade_alpha(eval_dist, name_max);
+            let health_alpha = fade_alpha(eval_dist, health_max);
+            let max_hp = num(d, hum, "MaxHealth", 100.0);
+            let hp = match d.prop(hum, "Health").or_else(|| d.prop(hum, "Health_XML")) {
+                Some(Variant::Float32(v)) => v,
+                Some(Variant::Float64(v)) => v as f32,
+                _ => max_hp,
+            };
+            // HealthDisplayType: 0 = DisplayWhenDamaged, 1 = AlwaysOn, 2 = AlwaysOff.
+            let hdt = enum_u32(d.prop(hum, "HealthDisplayType")).unwrap_or(0);
+            let show_hp = health_alpha > 0.0
+                && max_hp > 0.0
+                && (hdt == 1 || (hdt == 0 && hp < max_hp));
+            let name = match d.prop(hum, "DisplayName") {
+                Some(Variant::String(s)) if !s.is_empty() => s.clone(),
+                _ => d.dom.get_by_ref(model).map(|m| m.name.clone()).unwrap_or_default(),
+            };
+            let show_name = name_alpha > 0.0 && !name.is_empty();
+            if !show_name && !show_hp {
+                continue;
+            }
+            let clip = *view_proj * anchor.extend(1.0);
+            if clip.w <= 1e-4 {
+                continue;
+            }
+            let ndc = clip.truncate() / clip.w;
+            let center = Pos2::new(
+                rect.min.x + (ndc.x + 1.0) * 0.5 * rect.width(),
+                rect.min.y + (1.0 - ndc.y) * 0.5 * rect.height(),
+            );
+            if center.x < rect.min.x - 320.0
+                || center.x > rect.max.x + 320.0
+                || center.y < rect.min.y - 120.0
+                || center.y > rect.max.y + 120.0
+            {
+                continue;
+            }
+            let font_size = if cam_dist < 20.0 {
+                24.0
+            } else if cam_dist < 50.0 {
+                18.0
+            } else {
+                12.0
+            };
+            let name_color = char_team_colors
+                .iter()
+                .find(|(ch, _)| *ch == model)
+                .map(|(_, c)| *c)
+                .unwrap_or([1.0, 1.0, 1.0]);
+            entries.push(Entry {
+                cam_dist,
+                anchor,
+                center,
+                font_size,
+                name: if show_name { name } else { String::new() },
+                name_color,
+                name_alpha,
+                health_frac: show_hp.then(|| (hp / max_hp).clamp(0.0, 1.0)),
+                health_alpha,
+            });
+        }
+        if entries.is_empty() {
+            return;
+        }
+        entries.sort_unstable_by(|a, b| b.cam_dist.total_cmp(&a.cam_dist));
+        let font_spec = ("SourceSans".to_string(), 700, false);
+        let family = self.family(ctx, inp.store, &font_spec);
+        let em_per_size = ctx.fonts_mut(|fonts| {
+            let h = fonts.row_height(&egui::FontId::new(100.0, family.clone()));
+            if h > 1.0 { (100.0 / h).clamp(0.5, 1.2) } else { 0.85 }
+        });
+        let width = rect.width().max(1.0);
+        let height = rect.height().max(1.0);
+        let mut world_part: Vec<rustudio_render::world_gui::GuiBatch> = Vec::new();
+        for e in entries {
+            let clip_rz = *view_proj_rz * e.anchor.extend(1.0);
+            let depth = if clip_rz.w <= 1e-6 { 1.0 } else { clip_rz.z / clip_rz.w };
+            let mut shapes: Vec<Shape> = Vec::new();
+            if !e.name.is_empty() {
+                let c = e.name_color;
+                // Perceptual lightness threshold matching Roblox overhead drop shadow.
+                let lum = (0.25 * c[0] + 0.21 * c[1] + 0.0722 * c[2]).max(0.0).cbrt();
+                let light_shadow = (lum * 116.0 - 16.0) / 100.0 < 0.52;
+                let sh_v = if light_shadow { 0.8901961 } else { 0.19215687 };
+                let sh_col = rgba([sh_v, sh_v, sh_v], e.name_alpha * 0.5);
+                let fg_col = rgba(c, e.name_alpha);
+                let mut job = egui::text::LayoutJob::default();
+                let mut fmt = egui::TextFormat::simple(
+                    egui::FontId::new((e.font_size * em_per_size).max(1.0), family.clone()),
+                    fg_col,
+                );
+                fmt.line_height = Some(e.font_size);
+                job.append(&e.name, 0.0, fmt);
+                job.halign = egui::Align::Center;
+                job.round_output_to_gui = false;
+                let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
+                let pos = Pos2::new(e.center.x, e.center.y - 2.0 - e.font_size);
+                let mut shadow_ts = egui::epaint::TextShape::new(pos + egui::vec2(1.0, 1.0), galley.clone(), sh_col);
+                shadow_ts.override_text_color = Some(sh_col);
+                shapes.push(Shape::Text(shadow_ts));
+                shapes.push(Shape::Text(egui::epaint::TextShape::new(pos, galley, fg_col)));
+            }
+            if let Some(frac) = e.health_frac {
+                let bar_w = e.font_size * 4.0;
+                let x0 = e.center.x - bar_w * 0.5;
+                let x1 = x0 + bar_w;
+                let y0 = e.center.y + 2.0;
+                let y1 = e.center.y + 6.0;
+                let bg_col = rgba([0.396, 0.392, 0.392], e.health_alpha * 0.5);
+                let border_col = rgba([0.392, 0.392, 0.392], e.health_alpha);
+                // Backing and 1px frame.
+                shapes.push(Shape::rect_filled(
+                    Rect::from_min_max(Pos2::new(x0 - 1.0, y0 - 1.0), Pos2::new(x1 + 1.0, y1 + 1.0)),
+                    0.0,
+                    bg_col,
+                ));
+                shapes.push(Shape::rect_stroke(
+                    Rect::from_min_max(Pos2::new(x0 - 1.0, y0 - 1.0), Pos2::new(x1 + 1.0, y1 + 1.0)),
+                    0.0,
+                    egui::Stroke::new(1.0, border_col),
+                    egui::StrokeKind::Inside,
+                ));
+                let hp_rgb = if frac <= 0.1 {
+                    [1.0, 0.10980392, 0.0]
+                } else if frac >= 0.8 {
+                    [0.105882354, 0.9882353, 0.41960785]
+                } else if frac < 0.5 {
+                    let t = (frac - 0.1) / 0.4;
+                    [1.0, 0.10980392 + t * (0.85 - 0.10980392), 0.0]
+                } else {
+                    let t = (frac - 0.5) / 0.3;
+                    [
+                        1.0 + t * (0.105882354 - 1.0),
+                        0.85 + t * (0.9882353 - 0.85),
+                        t * 0.41960785,
+                    ]
+                };
+                if frac > 0.0 {
+                    shapes.push(Shape::rect_filled(
+                        Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x0 + bar_w * frac, y1)),
+                        0.0,
+                        rgba(hp_rgb, e.health_alpha),
+                    ));
+                }
+            }
+            // Refresh the tessellator's font atlas dimensions after layout_job
+            // so newly rasterized glyphs on frame 1 or atlas resize have valid UVs.
+            let atlas = ctx.fonts(|f| f.font_image_size());
+            let mut local_tess = Tessellator::new(
+                ppp_out,
+                TessellationOptions::default(),
+                atlas,
+                Vec::new(),
+            );
+            for shape in shapes {
+                let mut mesh = Mesh::default();
+                local_tess.tessellate_shape(shape, &mut mesh);
+                if mesh.is_empty() {
+                    continue;
+                }
+                let verts = mesh.vertices.iter().map(|v| rustudio_render::world_gui::GuiVertex {
+                    ndc: [
+                        (v.pos.x - rect.min.x) / width * 2.0 - 1.0,
+                        1.0 - (v.pos.y - rect.min.y) / height * 2.0,
+                    ],
+                    depth,
+                    uv: [v.uv.x, v.uv.y],
+                    color: v.color.to_array(),
+                    light: [1.0; 3],
+                    dist: e.cam_dist,
+                    alpha_mul: 1.0,
+                    ..Default::default()
+                });
+                rustudio_render::world_gui::push(&mut world_part, mesh.texture_id, verts, &mesh.indices);
+            }
+        }
+        if !world_part.is_empty() {
+            world_parts.push(WorldPart::Batches(world_part));
+        }
+    }
 }
 
 /// Where a SurfaceGui / BillboardGui is drawn, its canvas size and distance.
@@ -3208,7 +3605,47 @@ fn place_3d(
     };
     let world_off = vec3_of(d.prop(g, "StudsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
     let cam_off = vec3_of(d.prop(g, "StudsOffset")).unwrap_or(Vec3::ZERO);
-    let p = base + world_off + cam.right() * cam_off.x + cam.up() * cam_off.y
+    let ext_cam = vec3_of(d.prop(g, "ExtentsOffset")).unwrap_or(Vec3::ZERO);
+    let ext_world = vec3_of(d.prop(g, "ExtentsOffsetWorldSpace")).unwrap_or(Vec3::ZERO);
+    let extents_off = if ext_cam != Vec3::ZERO || ext_world != Vec3::ZERO {
+        let half = if doc::is_a(&host_class, "BasePart") {
+            let sz = vec3_of(d.prop(host, "Size")).unwrap_or(Vec3::new(2.0, 1.0, 2.0));
+            let rot = match d.prop(host, "CFrame") {
+                Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).rot,
+                _ => Mat3::IDENTITY,
+            };
+            let h = sz * 0.5;
+            Vec3::new(
+                rot.x_axis.x.abs() * h.x + rot.y_axis.x.abs() * h.y + rot.z_axis.x.abs() * h.z,
+                rot.x_axis.y.abs() * h.x + rot.y_axis.y.abs() * h.y + rot.z_axis.y.abs() * h.z,
+                rot.x_axis.z.abs() * h.x + rot.y_axis.z.abs() * h.y + rot.z_axis.z.abs() * h.z,
+            )
+        } else if doc::is_a(&host_class, "Model") {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for inst in d.dom.descendants_of(host) {
+                if !doc::is_a(&inst.class, "BasePart") {
+                    continue;
+                }
+                if let Some(Variant::CFrame(cf)) = d.prop(inst.referent(), "CFrame") {
+                    let pos = Vec3::new(cf.position.x, cf.position.y, cf.position.z);
+                    let h = vec3_of(d.prop(inst.referent(), "Size")).unwrap_or(Vec3::ONE) * 0.5;
+                    lo = lo.min(pos - h);
+                    hi = hi.max(pos + h);
+                }
+            }
+            if lo.is_finite() && hi.is_finite() { (hi - lo) * 0.5 } else { Vec3::ZERO }
+        } else {
+            Vec3::ZERO
+        };
+        ext_world * half
+            + cam.right() * (ext_cam.x * half.x)
+            + cam.up() * (ext_cam.y * half.y)
+            - cam.forward() * (ext_cam.z * half.z)
+    } else {
+        Vec3::ZERO
+    };
+    let p = base + world_off + extents_off + cam.right() * cam_off.x + cam.up() * cam_off.y
         - cam.forward() * cam_off.z;
     let dist = (p - cam.pos).length();
     let max = num(d, g, "MaxDistance", 0.0);
@@ -3571,7 +4008,7 @@ impl SurfaceView {
         let total: usize = verts.iter().sum();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 4);
         let parts = (total / per_thread).clamp(1, threads);
-        if parts == 1 || std::env::var_os("RUSTUDIO_GUI_ONE_THREAD").is_some() {
+        if cfg!(target_arch = "wasm32") || parts == 1 || std::env::var_os("RUSTUDIO_GUI_ONE_THREAD").is_some() {
             return jobs.iter().map(|j| self.project(j)).collect();
         }
         // Contiguous runs of jobs, cut where the running vertex count passes
@@ -4138,183 +4575,143 @@ mod device_screen_tests {
             "clip rect should cover full screen, got {clip_rect_drawn:?}"
         );
     }
-}
 
-#[cfg(test)]
-mod touch_scroll_tests {
-    use super::*;
-
-    fn hit(r: Ref, x0: f32, y0: f32, x1: f32, y1: f32, button: bool, scrolling: bool) -> Hit {
-        Hit {
-            r,
-            quad: [Pos2::new(x0, y0), Pos2::new(x1, y0), Pos2::new(x1, y1), Pos2::new(x0, y1)],
-            clip: None,
-            button,
-            textbox: false,
-            sink: button,
-            active: button,
-            scrolling,
-            page_layout: None,
-            drag: false,
-            painted: true,
-        }
-    }
-
-    /// A finger dragged over a ScrollingFrame scrolls it (the canvas
-    /// follows the finger, then keeps going when the finger leaves moving),
-    /// and the button it landed on in the list is not clicked by the lift.
-    /// The frame has Active off: the finger is still the camera's (`sunk`
-    /// comes from the button it landed on, as in Roblox).
     #[test]
-    fn a_finger_drags_a_scrolling_frame_and_does_not_click_through_it() {
-        let (sf, button) = (Ref::new(), Ref::new());
-        let mut gui = Gui { input_inset: Some(0.0), ..Gui::default() };
-        gui.hits.push(hit(sf, 0.0, 0.0, 200.0, 400.0, false, true));
-        gui.hits.push(hit(button, 0.0, 0.0, 200.0, 50.0, true, false));
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let touch = |state, x: f32, y: f32| GuiTouch { id: 3, state, pos: Pos2::new(x, y) };
-        let out = gui.touch_input(&[touch(TouchState::Begin, 100.0, 40.0)], rect);
-        assert!(out[0].sunk && out[0].began_on == vec![button], "{:?} {:?}", out[0].sunk, out[0].began_on);
-        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(r, [0.0, 0.0]) if *r == sf)), "{:?}", gui.events);
-        gui.events.clear();
-        gui.touch_input(&[touch(TouchState::Change, 100.0, 20.0)], rect);
-        gui.touch_input(&[touch(TouchState::Change, 100.0, 10.0)], rect);
-        let drags: Vec<[f32; 2]> = gui.events.iter().filter_map(|e| match e {
-            GuiEvent::ScrollDrag(r, d) if *r == sf => Some(*d),
-            _ => None,
-        }).collect();
-        assert_eq!(drags, vec![[0.0, 20.0], [0.0, 10.0]], "{:?}", gui.events);
-        gui.events.clear();
-        gui.touch_input(&[touch(TouchState::End, 100.0, 10.0)], rect);
-        let names: Vec<&str> = gui.events.iter().filter_map(|e| match e {
-            GuiEvent::Fire(r, n, _) if *r == button => Some(*n),
-            _ => None,
-        }).collect();
-        assert!(names.contains(&"MouseButton1Up") && !names.contains(&"MouseButton1Click") && !names.contains(&"Activated"), "{names:?}");
-        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::Fling(r, [_, vy]) if *r == sf && *vy > 0.0)), "{:?}", gui.events);
-        assert!(gui.touch_fingers.is_empty());
-
-        // A tap on the button, with the frame under it: a click, no scroll.
-        gui.events.clear();
-        gui.touch_input(&[touch(TouchState::Begin, 100.0, 40.0)], rect);
-        gui.touch_input(&[touch(TouchState::Change, 102.0, 41.0)], rect);
-        gui.touch_input(&[touch(TouchState::End, 102.0, 41.0)], rect);
-        let names: Vec<&str> = gui.events.iter().filter_map(|e| match e {
-            GuiEvent::Fire(r, n, _) if *r == button => Some(*n),
-            _ => None,
-        }).collect();
-        assert!(names.contains(&"MouseButton1Click") && names.contains(&"Activated"), "{names:?}");
-        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::Fling(..))), "{:?}", gui.events);
-
-        // A frame that doesn't scroll (ScrollingEnabled off: `scrolling`
-        // false) is dragged over like any frame.
-        gui.hits[0].scrolling = false;
-        gui.events.clear();
-        gui.touch_input(&[touch(TouchState::Begin, 100.0, 300.0)], rect);
-        gui.touch_input(&[touch(TouchState::Change, 100.0, 200.0)], rect);
-        gui.touch_input(&[touch(TouchState::End, 100.0, 200.0)], rect);
-        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..) | GuiEvent::Fling(..))), "{:?}", gui.events);
-    }
-
-    /// A finger on a Draggable frame (or a UIDragDetector's parent) drags
-    /// it as the mouse does (`share().drags`, marked a finger's so the
-    /// scripts don't end it for a mouse button that was never held): the
-    /// finger is the GUI's, and the ScrollingFrame behind the frame
-    /// doesn't scroll. A finger landing on a scrolling frame drawn over
-    /// a draggable one scrolls it instead.
-    #[test]
-    fn a_finger_drags_a_draggable_frame_instead_of_the_canvas_behind_it() {
-        let (sf, frame) = (Ref::new(), Ref::new());
-        let mut gui = Gui { input_inset: Some(0.0), ..Gui::default() };
-        gui.hits.push(hit(sf, 0.0, 0.0, 200.0, 400.0, false, true));
-        let mut d = hit(frame, 20.0, 20.0, 120.0, 80.0, false, false);
-        d.drag = true;
-        gui.hits.push(d);
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let touch = |state, x: f32, y: f32| GuiTouch { id: 7, state, pos: Pos2::new(x, y) };
-        let drags_of = |r: Ref| -> Vec<(u8, f32, f32, bool)> {
-            let mut sh = super::super::share();
-            let mine: Vec<_> = sh.drags.iter().filter(|d| d.0 == r).map(|d| (d.1, d.2, d.3, d.4)).collect();
-            sh.drags.retain(|d| d.0 != r);
-            mine
-        };
-        drags_of(frame);
-        let out = gui.touch_input(&[touch(TouchState::Begin, 50.0, 40.0)], rect);
-        assert!(out[0].sunk, "{out:?}");
-        gui.touch_input(&[touch(TouchState::Change, 60.0, 45.0)], rect);
-        gui.touch_input(&[touch(TouchState::Change, 60.0, 45.0)], rect);
-        gui.touch_input(&[touch(TouchState::End, 90.0, 70.0)], rect);
-        assert_eq!(
-            drags_of(frame),
-            vec![(0, 50.0, 40.0, true), (1, 60.0, 45.0, true), (2, 90.0, 70.0, true)]
-        );
-        assert!(!gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(..) | GuiEvent::Fling(..))), "{:?}", gui.events);
-        assert!(gui.touch_fingers.is_empty());
-
-        // The scrolling frame in front: it scrolls, nothing drags.
-        gui.hits.swap(0, 1);
-        gui.events.clear();
-        gui.touch_input(&[touch(TouchState::Begin, 50.0, 40.0)], rect);
-        gui.touch_input(&[touch(TouchState::Change, 50.0, 20.0)], rect);
-        gui.touch_input(&[touch(TouchState::End, 50.0, 20.0)], rect);
-        assert!(drags_of(frame).is_empty());
-        assert!(gui.events.iter().any(|e| matches!(e, GuiEvent::ScrollDrag(r, [0.0, 20.0]) if *r == sf)), "{:?}", gui.events);
-    }
-}
-
-#[cfg(test)]
-mod ime_tests {
-    use super::*;
-    use rbx_dom_weak::InstanceBuilder;
-
-    /// The soft keyboard's replacements (Android, src/android/ime.rs:
-    /// `share().tb_ime`, code points) type into the focused TextBox as a
-    /// selection and an insertion, in bytes; the box's state goes back out
-    /// in `tb_live` for the keyboard's mirror.
-    #[test]
-    fn soft_keyboard_replacements_edit_the_focused_textbox() {
-        // (channel 2's share: this thread's alone)
-        let _ch = super::super::share_channel(2);
-        let mut d = Document::empty();
+    fn core_gui_renders_above_high_display_order_player_gui() {
+        let mut d = Document::new_place();
         let root = d.dom.root_ref();
-        let sg = d.insert(root, InstanceBuilder::new("ScreenGui"));
-        let tb = d.insert(sg, InstanceBuilder::new("TextBox").with_property("Text", "héllo"));
-        let mut gui = Gui { focus: Some(tb), ..Gui::default() };
-        {
-            let mut sh = super::super::share();
-            sh.tb_live = None;
-            sh.tb_ime.clear();
-            // 'é' (code point 1, two bytes) becomes "E", then " wörld" goes on
-            // the end of the text as it is after that.
-            sh.tb_ime.push((1, 2, "E".to_string()));
-            sh.tb_ime.push((5, 5, " wörld".to_string()));
-            sh.tb_ime_sel = None;
-        }
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        let pg = d.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let admin_sg = d.insert(
+            pg,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("AdminGui")
+                .with_property("DisplayOrder", Variant::Int32(999)),
+        );
+        let admin_btn = d.insert(
+            admin_sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("AdminBtn")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 40))),
+        );
+        let core = d.find_child(root, "CoreGui").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let pl_sg = d.insert(
+            core,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("PlayerList")
+                .with_property("DisplayOrder", Variant::Int32(1)),
+        );
+        let pl_btn = d.insert(
+            pl_sg,
+            InstanceBuilder::new("TextButton")
+                .with_name("PlayerListRow")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 40))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let ctx = egui::Context::default();
-        ctx.begin_pass(egui::RawInput::default());
-        assert!(gui.keyboard(&ctx, &d));
-        ctx.end_pass().textures_delta.clear();
-        let texts: Vec<String> = gui.events.iter().filter_map(|e| match e {
-            GuiEvent::TextBoxUpdate { r, text: Some(t), .. } if *r == tb => Some(t.clone()),
-            _ => None,
-        }).collect();
-        assert_eq!(texts.last().map(String::as_str), Some("hEllo wörld"), "{texts:?}");
-        let live = super::super::share().tb_live.clone();
-        assert_eq!(live, Some(("hEllo wörld".to_string(), "hEllo wörld".len() as i32 + 1, -1, false)));
-        // (the Play loop writes the update to the document between frames)
-        d.dom.get_by_ref_mut(tb).unwrap().properties.insert(rbx_dom_weak::ustr("Text"), rbx_dom_weak::types::Variant::String("hEllo wörld".into()));
-        // A selection the keyboard set: code points 1..4 ("Ell").
-        super::super::share().tb_ime_sel = Some((1, 4));
-        ctx.begin_pass(egui::RawInput::default());
-        gui.keyboard(&ctx, &d);
-        ctx.end_pass().textures_delta.clear();
-        let live = super::super::share().tb_live.clone();
-        assert_eq!(live, Some(("hEllo wörld".to_string(), 5, 2, false)));
-        // Losing the focus takes the state away.
-        gui.focus = None;
-        ctx.begin_pass(egui::RawInput::default());
-        assert!(!gui.keyboard(&ctx, &d));
-        ctx.end_pass().textures_delta.clear();
-        assert!(super::super::share().tb_live.is_none());
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut painter = ui.painter().clone();
+            painter.set_clip_rect(rect);
+            gui.draw(
+                ui.ctx(),
+                &painter,
+                DrawIn {
+                    render_state: None,
+                    doc: &d,
+                    cam: &cam,
+                    rect,
+                    store: &mut store,
+                    doc_dir: None,
+                    playing: true,
+                    fixed_step: true,
+                    roots: Roots::View,
+                },
+            );
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            gui.object_at(Pos2::new(50.0, 75.0)),
+            Some(pl_btn),
+            "CoreGui ScreenGui (DisplayOrder 1) must sit above PlayerGui ScreenGui (DisplayOrder 999); admin_btn={admin_btn:?}"
+        );
+    }
+
+    #[test]
+    fn humanoid_overhead_nameplate_draws_and_skips_local_player() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let ws = d.workspace().expect("workspace");
+        let npc = d.insert(ws, InstanceBuilder::new("Model").with_name("Spawn Shop"));
+        let cam = Camera::default();
+        let head_pos = cam.pos + cam.forward() * 20.0;
+        let _head = d.insert(
+            npc,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(head_pos.x, head_pos.y, head_pos.z),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    )),
+                )
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 1.0, 1.0))),
+        );
+        let hum = d.insert(
+            npc,
+            InstanceBuilder::new("Humanoid")
+                .with_name("Humanoid")
+                .with_property("DisplayDistanceType", Variant::Enum(Enum::from_u32(0))),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut d);
+        let mut store = AssetStore::default();
+        let mut draw_once = |gui: &mut Gui, d: &Document| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut painter = ui.painter().clone();
+                painter.set_clip_rect(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc: d,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            gui.world_batches.len()
+        };
+        assert!(!gui.humanoid_roots.is_empty(), "sync_roots must track Workspace Humanoids (roots_doc={} doc_id={})", gui.roots_doc, d.id);
+        let batches = draw_once(&mut gui, &d);
+        assert!(batches > 0, "NPC Humanoid nameplate should emit world GUI batches (humanoids={})", gui.humanoid_roots.len());
+
+        // DisplayDistanceType = None (2) hides the nameplate.
+        d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(2)));
+        assert_eq!(draw_once(&mut gui, &d), 0, "DisplayDistanceType=None must hide nameplate");
+
+        // Re-enable, then mark as LocalPlayer.Character -> hidden.
+        d.set_prop_live(hum, "DisplayDistanceType".into(), Variant::Enum(Enum::from_u32(0)));
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.insert(players, InstanceBuilder::new("Player").with_name("Local"));
+        d.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        d.set_prop_live(lp, "Character".into(), Variant::Ref(npc));
+        assert_eq!(draw_once(&mut gui, &d), 0, "LocalPlayer's own Humanoid nameplate must be hidden");
     }
 }

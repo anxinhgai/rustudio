@@ -188,8 +188,15 @@ impl Editor {
 
     /// After a teleported session: asset delivery answers for the open place again.
     fn restore_place_context(&self) {
-        if let Some(o) = self.game.doc.cloud.as_ref() {
-            rustudio_account::session::set_place_context(o.place_id);
+        if let Some(place) = self
+            .game
+            .doc
+            .cloud
+            .as_ref()
+            .map(|o| o.place_id)
+            .or_else(|| self.live_team_create_place())
+        {
+            rustudio_account::session::set_place_context(place);
         }
     }
 

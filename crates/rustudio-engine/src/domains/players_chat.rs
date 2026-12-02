@@ -1348,6 +1348,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "core_scripts_active",
         lua.create_function(|lua, ()| Ok(world(lua).is_ok_and(|w| !w.core_scripts.scripts.is_empty())))?,
     )?;
+    r.set(
+        "toggle_pause_menu",
+        lua.create_function(|_, ()| {
+            crate::gui::share().toggle_pause_menu_req = true;
+            Ok(())
+        })?,
+    )?;
+    r.set(
+        "toggle_emotes",
+        lua.create_function(|_, ()| {
+            crate::gui::share().toggle_emotes_req = true;
+            Ok(())
+        })?,
+    )?;
     let r_ui = r.clone();
     r.set(
         "load_ui",
@@ -1432,19 +1446,34 @@ pub struct Identity {
 /// Fetches `uid`'s identity through the login session (waits up to `max`;
 /// kept for the process). None when signed out or unreachable.
 pub fn account_identity(uid: i64, max: std::time::Duration) -> Option<Identity> {
-    let t0 = std::time::Instant::now();
-    loop {
-        match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
-            web::Poll::Ready(v) => {
-                return Some(Identity {
-                    account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
-                    verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
-                    premium: v["Premium"].as_bool().unwrap_or(false),
-                })
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = max;
+        return match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
+            web::Poll::Ready(v) => Some(Identity {
+                account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
+                verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
+                premium: v["Premium"].as_bool().unwrap_or(false),
+            }),
+            web::Poll::Failed(_) | web::Poll::Pending => None,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t0 = rustudio_core::time::Instant::now();
+        loop {
+            match web::poll(&format!("identity:{uid}"), web::identity(uid)) {
+                web::Poll::Ready(v) => {
+                    return Some(Identity {
+                        account_age: v["AccountAge"].as_i64().unwrap_or(0) as i32,
+                        verified: v["HasVerifiedBadge"].as_bool().unwrap_or(false),
+                        premium: v["Premium"].as_bool().unwrap_or(false),
+                    })
+                }
+                web::Poll::Failed(_) => return None,
+                web::Poll::Pending if t0.elapsed() < max => std::thread::sleep(std::time::Duration::from_millis(20)),
+                web::Poll::Pending => return None,
             }
-            web::Poll::Failed(_) => return None,
-            web::Poll::Pending if t0.elapsed() < max => std::thread::sleep(std::time::Duration::from_millis(20)),
-            web::Poll::Pending => return None,
         }
     }
 }
@@ -1654,6 +1683,56 @@ mod tests {
         assert_eq!(res, "ok");
     }
 
+    /// A player's message comes with the default PrefixText the Roblox
+    /// client gives it: the sender's DisplayName and a colon in its name
+    /// colour as rich text, the colour its Name hashes to (Roblox's classic
+    /// palette) or, on a team, the team's colour. ExpChat draws it as it is.
+    #[test]
+    fn message_prefix_is_the_sender_name_in_its_colour() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        let teams = doc.find_child(root, "Teams").unwrap();
+        let red = doc.dom.insert(
+            teams,
+            rbx_dom_weak::InstanceBuilder::new("Team")
+                .with_name("Red")
+                .with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let player = |name: &str, display: &str, id: i64| {
+            rbx_dom_weak::InstanceBuilder::new("Player")
+                .with_name(name)
+                .with_property("DisplayName", display.to_string())
+                .with_property("UserId", Variant::Int64(id))
+        };
+        doc.dom.insert(players, player("Builderman", "Builder", 156));
+        doc.dom.insert(
+            players,
+            player("Teamed", "OnRed", 157).with_property("Team", Variant::Ref(red)).with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).expect("step");
+        let res: String = rt
+            .lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local general = T:FindFirstChild("TextChannels"):FindFirstChild("RBXGeneral")
+                local got = {}
+                T.MessageReceived:Connect(function(m) table.insert(got, m.PrefixText) end)
+                __rs_pc_client_receive(general, 156, "text", "hi", "hi", "", "m1")
+                __rs_pc_client_receive(general, 157, "text", "hi", "hi", "", "m2")
+                return table.concat(got, "|")
+                "#,
+            )
+            .eval()
+            .expect("messages");
+        assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
     #[test]
     fn player_team_and_team_color_sync() {
         let mut doc = Document::new_place();
@@ -1733,5 +1812,59 @@ mod tests {
             .eval()
             .expect("team sync test");
         assert!(res.contains("-Spec:P1") && res.contains("+RED:P1") && res.contains("-RED:P1"), "got {res}");
+    }
+}
+
+#[cfg(test)]
+mod removed_player_tests {
+    use rbx_dom_weak::types::{Enum, Variant};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::log::Level;
+
+    use crate::runtime::*;
+
+    /// Replication's delete removes a Player that left from the server
+    /// side's DataModel outright (no Destroy, no Lua). The server's chat
+    /// step still drops that player's TextSources, without touching the
+    /// removed Player ("attempt to use an Instance that no longer exists"
+    /// every frame before).
+    #[test]
+    fn chat_sources_of_a_removed_player_go_without_errors() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let players = d.find_child(root, "Players").unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let player = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player").with_name("Leaver").with_property("UserId", Variant::Int64(42)),
+        );
+        let tcs = d
+            .find_child(root, "TextChatService")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("TextChatService").with_name("TextChatService")));
+        if let Some(i) = d.dom.get_by_ref_mut(tcs) {
+            i.properties.insert("ChatVersion".into(), Variant::Enum(Enum::from_u32(1)));
+            i.properties.insert("CreateDefaultTextChannels".into(), Variant::Bool(true));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let sources = |rt: &Runtime| {
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            d.dom.descendants().filter(|i| i.class == "TextSource").count()
+        };
+        assert_eq!(sources(&rt), 2, "RBXSystem and RBXGeneral sources for the player");
+        rt.world_mut().unwrap().dm().dom.destroy(player);
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        assert_eq!(sources(&rt), 0);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
     }
 }

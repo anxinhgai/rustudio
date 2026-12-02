@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{
     BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties, Enum,
     Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint, PhysicalProperties,
@@ -47,6 +47,8 @@ pub struct PropertiesState {
     /// True from the click that opens a text cell until `TextEdit` has focus
     /// and its full-selection range has been applied.
     select_all_pending: bool,
+    /// Frame number on which `editing` was opened (avoids closing on the opening click).
+    edit_open_frame: u64,
     /// The word a double-click selected, held until the button is released
     /// (egui would otherwise select on release and flash a caret on press).
     /// Quick presses counted toward double/triple click: frame, count, time, place.
@@ -67,6 +69,10 @@ pub struct PropertiesState {
     pub ribbon_brick: Option<crate::color_editors::BrickPopup>,
     /// Studio's Select Color dialog, when open.
     pub color_dialog: Option<crate::color_editors::ColorDialog>,
+    /// Floating Roblox Studio-style NumberSequence curve editor, when open.
+    pub number_seq_editor: Option<crate::number_sequence_editor::NumberSequenceEditor>,
+    /// Floating Roblox Studio-style ColorSequence gradient editor, when open.
+    pub color_seq_editor: Option<crate::color_sequence_editor::ColorSequenceEditor>,
     /// The dialog's 16 custom colours (kept for the session, as Qt does).
     pub custom_colors: [Option<[u8; 3]>; 16],
     /// A slider being dragged: the property and the values before.
@@ -234,12 +240,208 @@ fn mul(a: &Xform, b: &Xform) -> Xform {
     Xform { pos: a.pos + a.rot * b.pos, rot: a.rot * b.rot }
 }
 
+/// The rotation after setting an Attachment's Axis (or SecondaryAxis): the
+/// same rule as the Lua runtime's setter (runtime.rs). Axis becomes the X
+/// axis, the old Y made perpendicular to it (the old Z when parallel);
+/// SecondaryAxis keeps X and takes Y perpendicular to it, ignored when
+/// parallel. Z = X × Y, and a zero vector changes nothing.
+fn attachment_rot_after_axis(rot: Mat3, v: Vec3, secondary: bool) -> Mat3 {
+    let (x0, y0, z0) = (rot.x_axis, rot.y_axis, rot.z_axis);
+    if v.length_squared() < 1e-12 {
+        rot
+    } else if secondary {
+        let y = v - x0 * v.dot(x0);
+        if y.length_squared() < 1e-10 {
+            rot
+        } else {
+            let y = y.normalize();
+            Mat3::from_cols(x0, y, x0.cross(y))
+        }
+    } else {
+        let x = v.normalize();
+        let y = y0 - x * y0.dot(x);
+        let y = if y.length_squared() < 1e-10 { z0.cross(x) } else { y };
+        let y = y.normalize();
+        Mat3::from_cols(x, y, x.cross(y))
+    }
+}
+
 fn cf_of(v: Option<Variant>) -> Option<Xform> {
     match v? {
         Variant::CFrame(cf) => Some(Xform::from_cframe(&cf)),
         Variant::OptionalCFrame(Some(cf)) => Some(Xform::from_cframe(&cf)),
         _ => None,
     }
+}
+
+fn part_is_anchored(doc: &doc::Document, r: Ref) -> bool {
+    matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)))
+        || doc.class_of(r).as_deref() == Some("Terrain")
+}
+
+/// Computes `(AssemblyRootPart, any_anchored, members)` for `r`'s rigidly joined
+/// assembly using Studio's tie-breaking order:
+/// 1. Anchored beats unanchored
+/// 2. Non-`Massless` beats `Massless` (even with higher `RootPriority` / volume)
+/// 3. Higher `RootPriority`
+/// 4. Larger bounding volume (tie-break by longest axis)
+fn edit_assembly_info(doc: &doc::Document, r: Ref) -> (Ref, bool, Vec<Ref>) {
+    let members = crate::part_drag::rigid_assembly(doc, &[r]);
+    if part_is_anchored(doc, r) {
+        return (r, true, members);
+    }
+    if let Some(&anc) = members.iter().find(|&&p| part_is_anchored(doc, p)) {
+        return (anc, true, members);
+    }
+    let key = |p: Ref| {
+        let s = doc::vec3_of(doc.prop(p, "Size")).unwrap_or(Vec3::ONE);
+        let non_massless = !matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
+        let priority = doc::f32_of(doc.prop(p, "RootPriority")).unwrap_or(0.0) as i32;
+        (non_massless, priority, s.x * s.y * s.z, s.max_element())
+    };
+    let mut best = members[0];
+    let mut bk = key(best);
+    for &p in &members[1..] {
+        let k = key(p);
+        let better = (k.0, k.1) > (bk.0, bk.1)
+            || (k.0, k.1) == (bk.0, bk.1)
+                && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
+        if better {
+            best = p;
+            bk = k;
+        }
+    }
+    (best, false, members)
+}
+
+/// Edit/Play-mode `Active` for joints and constraints (never called for
+/// `NoCollisionConstraint`, which has no `.Active` property).
+fn edit_joint_active(doc: &doc::Document, r: Ref, class: &str, playing: bool) -> bool {
+    if !rustudio_core::body::joint_enabled(doc, r) {
+        return false;
+    }
+    let in_ws = |x: Ref| doc.workspace().map_or(true, |ws| doc.is_ancestor(ws, x));
+    if !in_ws(r) {
+        return false;
+    }
+    let is_rigid = rustudio_core::body::is_rigid_joint(class)
+        && (class != "AnimationConstraint"
+            || !matches!(doc.prop(r, "IsKinematic"), Some(Variant::Bool(false))));
+    if is_rigid {
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+            return false;
+        };
+        return p0 != p1
+            && in_ws(p0)
+            && in_ws(p1)
+            && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1));
+    }
+    // Non-rigid joints (`Rotate*`) and mechanical/mover constraints stay
+    // `Active = false` in Edit mode until simulated.
+    if !playing {
+        return false;
+    }
+    let att_part = |k: &str| match doc.prop(r, k) {
+        Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(doc, a),
+        _ => None,
+    };
+    let one_att = matches!(
+        class,
+        "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity"
+    ) || (matches!(class, "AlignPosition" | "AlignOrientation")
+        && doc::enum_u32(doc.prop(r, "Mode")) == Some(0));
+    if doc::is_a(class, "JointInstance") {
+        let Some((p0, p1)) = rustudio_core::body::joint_parts(doc, r) else {
+            return false;
+        };
+        p0 != p1 && in_ws(p0) && in_ws(p1) && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1))
+    } else if one_att {
+        att_part("Attachment0").is_some_and(|p0| in_ws(p0) && !part_is_anchored(doc, p0))
+    } else {
+        match (att_part("Attachment0"), att_part("Attachment1")) {
+            (Some(p0), Some(p1)) => {
+                in_ws(p0) && in_ws(p1) && !(part_is_anchored(doc, p0) && part_is_anchored(doc, p1))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Computes `CurrentAngle` (deg), `CurrentPosition`, `CurrentDistance`, and
+/// `CurrentLength` directly from `Attachment0` / `Attachment1` world frames.
+fn constraint_current_readout(doc: &doc::Document, r: Ref, class: &str, prop: &str) -> f32 {
+    let refp = |k: &str| match doc.prop(r, k) {
+        Some(Variant::Ref(x)) if x.is_some() => Some(x),
+        _ => None,
+    };
+    let (Some(a0), Some(a1)) = (
+        refp("Attachment0").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
+        refp("Attachment1").and_then(|a| rustudio_core::attachment::world(doc, a, true)),
+    ) else {
+        return 0.0;
+    };
+    let signed_angle = |n: Vec3, r0: Vec3, v: Vec3| -> f32 {
+        let vp = v - n * n.dot(v);
+        r0.cross(vp).dot(n).atan2(r0.dot(vp)).to_degrees()
+    };
+    match (class, prop) {
+        ("HingeConstraint", "CurrentAngle") => {
+            signed_angle(a0.rot.x_axis, a0.rot.y_axis, a1.rot.y_axis)
+        }
+        ("CylindricalConstraint", "CurrentAngle") => {
+            let inc = doc::f32_of(doc.prop(r, "InclinationAngle")).unwrap_or(0.0).to_radians();
+            let (s, c) = inc.sin_cos();
+            let n = a0.rot.x_axis * c + a0.rot.y_axis * s;
+            let r0 = a0.rot.y_axis * c - a0.rot.x_axis * s;
+            signed_angle(n, r0, a1.rot.y_axis)
+        }
+        ("TorsionSpringConstraint", "CurrentAngle") => {
+            a0.rot.y_axis.dot(a1.rot.y_axis).clamp(-1.0, 1.0).acos().to_degrees()
+        }
+        ("PrismaticConstraint" | "CylindricalConstraint" | "SlidingBallConstraint", "CurrentPosition") => {
+            (a1.pos - a0.pos).dot(a0.rot.x_axis)
+        }
+        ("RodConstraint" | "RopeConstraint", "CurrentDistance")
+        | ("SpringConstraint", "CurrentLength") => (a1.pos - a0.pos).length(),
+        _ => 0.0,
+    }
+}
+
+/// Property updates for writing `WeldConstraint.Part0` or `Part1`: keeps
+/// `Part0Internal`/`Part1Internal`, `CFrame0 = p0.inverse() * p1`, and `State`
+/// bit 2 (`0x4`, valid `CFrame0` flag) in sync.
+fn weld_constraint_part_changes(
+    doc: &doc::Document,
+    r: Ref,
+    prop: &str,
+    new_ref: Ref,
+) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
+    let internal = if prop == "Part0" { "Part0Internal" } else { "Part1Internal" };
+    let other_prop = if prop == "Part0" { "Part1" } else { "Part0" };
+    let other_ref = match doc.prop(r, other_prop) {
+        Some(Variant::Ref(x)) => x,
+        _ => Ref::none(),
+    };
+    let (p0, p1) = if prop == "Part0" { (new_ref, other_ref) } else { (other_ref, new_ref) };
+    let prev_state = match doc.prop(r, "State") {
+        Some(Variant::Int32(s)) => s,
+        _ => 3,
+    };
+    let mut out = vec![
+        (r, ustr(prop), Variant::Ref(new_ref)),
+        (r, ustr(internal), Variant::Ref(new_ref)),
+    ];
+    if p0.is_some() && p1.is_some() {
+        if let (Some(xf0), Some(xf1)) = (doc::xform_of(doc, p0), doc::xform_of(doc, p1)) {
+            let inv = xf0.inverse();
+            let rel = Xform { pos: inv.apply(xf1.pos), rot: inv.rot * xf1.rot };
+            out.push((r, ustr("CFrame0"), Variant::CFrame(rel.to_cframe())));
+            out.push((r, ustr("State"), Variant::Int32(prev_state | 4)));
+            return out;
+        }
+    }
+    out.push((r, ustr("State"), Variant::Int32(prev_state & !4)));
+    out
 }
 
 /// A value's text as Studio shows it (None: drawn by its own widget).
@@ -473,22 +675,36 @@ impl Painter<'_> {
     }
 }
 
+impl PropertiesState {
+    pub fn editing_active(&self) -> bool {
+        self.editing.is_some()
+    }
+}
+
 impl Editor {
     pub(crate) fn properties_interacting(&self) -> bool {
-        self.props.editing.is_some() || self.props.slider_drag.is_some()
-            || self.props.brick_popup.is_some() || self.props.color_dialog.is_some()
+        self.props.editing.is_some()
+            || self.props.slider_drag.is_some()
+            || self.props.brick_popup.is_some()
+            || self.props.color_dialog.is_some()
+            || self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
+            || self.props.ref_pick.is_some()
     }
 
     pub fn properties_ui(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
         // Studio: the filter field always, its shortcut in the hint; the
         // selection's class and name are in the panel's title.
-        ui.add(
+        let filter_resp = ui.add(
             egui::TextEdit::singleline(&mut self.props.filter)
                 .id(egui::Id::new(PROPS_FILTER_ID))
                 .hint_text(format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P")))
                 .desired_width(f32::INFINITY),
         );
+        if filter_resp.clicked() || filter_resp.gained_focus() {
+            crate::android_bridge::show_keyboard_now();
+        }
         ui.add_space(2.0);
         self.props.drawn.clear();
         self.ui_rects.insert("props.panel", ui.max_rect());
@@ -503,6 +719,8 @@ impl Editor {
         if self.props.active_for != Some(first) {
             self.props.active_for = Some(first);
             self.props.active_row = None;
+            self.props.editing = None;
+            self.props.select_all_pending = false;
         }
         let can_collide = !matches!(self.game.doc.prop(first, "CanCollide"), Some(Variant::Bool(false)));
         let mut cats = self
@@ -635,7 +853,8 @@ impl Editor {
 
     /// The two-column cell frame of a row: (row rect, name right edge, value rect).
     fn cells(p: &mut Painter, key: &str) -> (Rect, Rect, egui::Response) {
-        let (r, resp) = p.row(key, ROW_H + 1.0);
+        let row_h = if rustudio_core::rustudio_settings::mobile_ui() { 28.0 } else { ROW_H };
+        let (r, resp) = p.row(key, row_h + 1.0);
         let painter = p.ui.painter();
         painter.line_segment([Pos2::new(r.min.x, r.max.y - 0.5), Pos2::new(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, BAND));
         let div = r.min.x + (r.width() * DIVIDER).round();
@@ -701,27 +920,68 @@ impl Editor {
                 Some(Variant::Color3uint8(c)) => Some(Variant::BrickColor(nearest_brick([c.r, c.g, c.b]))),
                 _ => None,
             }),
-            // A part's mass facts, read-only and worked out as Studio shows
-            // them (captured RefPart 4×1.2×2 Plastic: Mass 6.72, AssemblyMass
-            // inf when anchored, root itself, centre at its position).
+            // A part's assembly mass facts, computed across its rigidly joined
+            // assembly (`Weld`, `Snap`, `Glue`, `Motor*`, `WeldConstraint`,
+            // `RigidConstraint`, kinematic `AnimationConstraint`).
             "Mass" | "AssemblyMass" | "AssemblyRootPart" | "AssemblyCenterOfMass" if doc::is_a(class, "BasePart") => {
-                let size = match self.game.doc.prop(r, "Size") {
-                    Some(Variant::Vector3(s)) => s,
-                    _ => Vector3::new(4.0, 1.2, 2.0),
+                let doc = &self.game.doc;
+                let (root, any_anchored, members) = edit_assembly_info(doc, r);
+                let eff_mass = |p: Ref| -> f32 {
+                    let massless = matches!(doc.prop(p, "Massless"), Some(Variant::Bool(true)));
+                    if massless && p != root && !part_is_anchored(doc, p) {
+                        0.0
+                    } else {
+                        rustudio_physics::physics::part_mass(doc, p).mass
+                    }
                 };
-                let density = match self.game.doc.prop(r, "CustomPhysicalProperties") {
-                    Some(Variant::PhysicalProperties(PhysicalProperties::Custom(c))) => c.density(),
-                    _ => rustudio_core::mech::PART_DENSITY,
-                };
-                let mass = size.x * size.y * size.z * density;
-                let anchored = matches!(self.game.doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
                 Some(match name {
-                    "Mass" => Variant::Float32(mass),
-                    "AssemblyMass" if anchored => Variant::String("inf".into()),
-                    "AssemblyMass" => Variant::Float32(mass),
-                    "AssemblyRootPart" => Variant::Ref(r),
-                    _ => Variant::Vector3(rustudio_core::math::rv3(rustudio_render::scene::xform_of(&self.game.doc, r).map(|x| x.pos).unwrap_or_default())),
+                    "Mass" => Variant::Float32(eff_mass(r)),
+                    "AssemblyRootPart" => Variant::Ref(root),
+                    "AssemblyMass" if any_anchored => Variant::String("inf".into()),
+                    "AssemblyMass" => {
+                        let total: f32 = members.iter().map(|&p| eff_mass(p)).sum();
+                        Variant::Float32(total)
+                    }
+                    _ => {
+                        let mut total_m = 0.0f32;
+                        let mut weighted = Vec3::ZERO;
+                        for &p in &members {
+                            let pm = rustudio_physics::physics::part_mass(doc, p);
+                            let em = eff_mass(p);
+                            if em > 0.0 {
+                                let xf = rustudio_render::scene::xform_of(doc, p)
+                                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                                weighted += xf.apply(pm.com) * em;
+                                total_m += em;
+                            }
+                        }
+                        let com = if total_m > 0.0 {
+                            weighted / total_m
+                        } else {
+                            rustudio_render::scene::xform_of(doc, root)
+                                .map(|x| x.pos)
+                                .unwrap_or_default()
+                        };
+                        Variant::Vector3(rustudio_core::math::rv3(com))
+                    }
                 })
+            }
+            // Constraint & rigid joint `Active` readout (NoCollisionConstraint has no `.Active`).
+            "Active"
+                if class != "NoCollisionConstraint"
+                    && (rustudio_core::body::is_rigid_joint(class)
+                        || doc::is_a(class, "JointInstance")
+                        || doc::is_a(class, "Constraint")) =>
+            {
+                let doc = &self.game.doc;
+                let playing = self.game.play.is_some();
+                Some(Variant::Bool(edit_joint_active(doc, r, class, playing)))
+            }
+            // Constraint `CurrentAngle`, `CurrentPosition`, `CurrentDistance`, `CurrentLength`.
+            "CurrentAngle" | "CurrentPosition" | "CurrentDistance" | "CurrentLength"
+                if doc::is_a(class, "Constraint") =>
+            {
+                Some(Variant::Float32(constraint_current_readout(&self.game.doc, r, class, name)))
             }
             // Studio shows PhysicalProperties as a checkbox: Current is always
             // ticked (greyed), Custom is ticked when set.
@@ -822,6 +1082,29 @@ impl Editor {
                     read(if class == "Sound" { "SoundId" } else { "Asset" })
                 };
                 Some(Variant::Content(rbx_dom_weak::types::Content::from(uri)))
+            }
+            // An Attachment's axes come from its CFrame: Axis is the local X
+            // axis, SecondaryAxis the local Y. The World forms apply the
+            // parent part's frame (and any Bones above it). Nothing stores
+            // them as separate properties, so reading them from the document
+            // would show zero.
+            "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis" if doc::is_a(class, "Attachment") => {
+                let doc = &self.game.doc;
+                let world = name.starts_with("World");
+                let xf = if world {
+                    rustudio_core::attachment::world(doc, r, false)?
+                } else {
+                    rustudio_core::attachment::local(doc, r, false)
+                };
+                let axis = if name.ends_with("SecondaryAxis") { xf.rot.y_axis } else { xf.rot.x_axis };
+                Some(Variant::Vector3(rustudio_core::math::rv3(axis)))
+            }
+            // WorldCFrame is computed from the attachment's CFrame and its
+            // parent part, so it moves with the part and is never a stored
+            // property. (The row itself is a Position / Orientation frame;
+            // this covers reads outside the row, such as multi-selection.)
+            "WorldCFrame" if doc::is_a(class, "Attachment") => {
+                rustudio_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
             }
             _ if matches!(class, "Sound" | "AudioPlayer") && self.live_sound_prop(r, name).is_some() => {
                 self.live_sound_prop(r, name)
@@ -1013,21 +1296,41 @@ impl Editor {
                     p.ui.painter().add(egui::Shape::mesh(mesh));
                 }
                 p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, BAND), egui::StrokeKind::Inside);
-                let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                 let text = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
                 if ro {
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                     Self::value_label(p, tv, &text, color);
                 } else {
-                    let rgb = color_seq_constant(seq).unwrap_or_else(|| {
-                        seq.keypoints.first().map(|k| [
-                            (k.color.r * 255.0).round() as u8,
-                            (k.color.g * 255.0).round() as u8,
-                            (k.color.b * 255.0).round() as u8,
-                        ]).unwrap_or([255, 255, 255])
-                    });
+                    let has_btn = v.width() > 56.0;
+                    let (text_max_x, btn_clicked) = if has_btn {
+                        let btn_r = Rect::from_min_max(
+                            Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                            Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
+                        );
+                        let btn_resp = p.ui.interact(btn_r, egui::Id::new(("color_seq_editor_btn", name)), Sense::click());
+                        let bg = if btn_resp.hovered() {
+                            Color32::from_rgb(66, 70, 82)
+                        } else {
+                            Color32::from_rgb(48, 51, 60)
+                        };
+                        p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                        p.ui.painter().text(
+                            btn_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "...",
+                            FontId::proportional(FONT),
+                            TEXT,
+                        );
+                        let clicked = btn_resp.on_hover_text("Open ColorSequence Editor").clicked();
+                        (btn_r.min.x - 2.0, clicked)
+                    } else {
+                        (v.max.x, false)
+                    };
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), Pos2::new(text_max_x.max(sw.max.x + 6.0), v.max.y));
                     let on_swatch = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x);
-                    if clicked_value && on_swatch {
-                        self.open_color_dialog(name, rgb);
+                    let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= tv.max.x);
+                    if btn_clicked || (clicked_value && on_swatch) {
+                        self.open_color_sequence_editor(sel, name);
                     }
                     let plain = if mixed {
                         String::new()
@@ -1040,7 +1343,7 @@ impl Editor {
                     if !editing {
                         Self::value_label(p, tv, &text, color);
                     }
-                    if let Some(t) = self.text_cell(p, name, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_value && !on_swatch) {
+                    if let Some(t) = self.text_cell(p, name, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_value && !on_swatch && !btn_clicked && !on_btn) {
                         if let Some(nv) = parse_like(&value, &t) {
                             edits.push(Edit::Prop(name.to_string(), nv));
                         }
@@ -1309,6 +1612,50 @@ impl Editor {
                     }
                 }
             }
+            // NumberSequence property: inline single/two-number text input plus
+            // right-aligned `...` button opening the curve editor.
+            Variant::NumberSequence(_) => {
+                let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
+                let has_btn = !ro && v.width() > 36.0;
+                let (text_v, btn_clicked) = if has_btn {
+                    let btn_r = Rect::from_min_max(
+                        Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                        Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
+                    );
+                    let btn_resp = p.ui.interact(btn_r, egui::Id::new(("number_seq_editor_btn", name)), Sense::click());
+                    let bg = if btn_resp.hovered() {
+                        Color32::from_rgb(66, 70, 82)
+                    } else {
+                        Color32::from_rgb(48, 51, 60)
+                    };
+                    p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                    p.ui.painter().text(
+                        btn_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "...",
+                        FontId::proportional(FONT),
+                        TEXT,
+                    );
+                    let clicked = btn_resp.on_hover_text("Open NumberSequence Editor").clicked();
+                    (Rect::from_min_max(v.min, Pos2::new(btn_r.min.x - 2.0, v.max.y)), clicked)
+                } else {
+                    (v, false)
+                };
+                if btn_clicked {
+                    self.open_number_sequence_editor(sel, name);
+                }
+                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
+                if let Some(t) = self.text_cell(p, name, text_v, &shown, ro, clicked_value && !btn_clicked && !on_btn && !ro) {
+                    if let Some(Variant::NumberSequence(mut ns)) = parse_like(&value, &t) {
+                        let bounds = crate::number_sequence_editor::NumberSequenceBounds::for_property(class, name);
+                        for kp in &mut ns.keypoints {
+                            kp.value = bounds.clamp_value(kp.value);
+                            kp.envelope = bounds.clamp_envelope(kp.value, kp.envelope);
+                        }
+                        edits.push(Edit::Prop(name.to_string(), Variant::NumberSequence(ns)));
+                    }
+                }
+            }
             // Studio FontPropertyItem: family picker, opening to Weight and Style.
             Variant::Font(f) => {
                 let f = f.clone();
@@ -1473,11 +1820,60 @@ impl Editor {
             Variant::Tags(_) | Variant::Attributes(_) => {}
             Variant::Ref(cur) => {
                 let picking_this = self.props.ref_pick.as_ref().is_some_and(|pk| pk.prop == name);
-                if picking_this {
+                let expected = expected_ref_class(class, name);
+                let dragging_any = egui::DragAndDrop::has_any_payload(p.ui.ctx());
+                let mut dnd_valid: Option<bool> = None;
+                if !ro {
+                    if let Some(payload) = resp.dnd_hover_payload::<crate::explorer::DragRefs>() {
+                        let valid = payload.0.len() == 1
+                            && self.ref_value_accepts(name, sel, &expected, payload.0[0]);
+                        dnd_valid = Some(valid);
+                        if valid {
+                            p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
+                            p.ui.painter().rect_stroke(
+                                v,
+                                2.0,
+                                egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                        } else {
+                            p.ui.painter().rect_stroke(
+                                v,
+                                2.0,
+                                egui::Stroke::new(1.0, Color32::from_rgb(160, 70, 70)),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+                        }
+                        if let Some(dropped) = resp.dnd_release_payload::<crate::explorer::DragRefs>() {
+                            if dropped.0.len() == 1
+                                && self.ref_value_accepts(name, sel, &expected, dropped.0[0])
+                            {
+                                self.props.ref_pick = None;
+                                edits.push(Edit::Prop(name.to_string(), Variant::Ref(dropped.0[0])));
+                            } else if dropped.0.len() != 1 {
+                                self.warn(format!("{name} expects a single {expected}"));
+                            } else {
+                                let got = self
+                                    .game
+                                    .doc
+                                    .class_of(dropped.0[0])
+                                    .unwrap_or_else(|| ustr("Instance"));
+                                if name == "Parent" && doc::is_a(&got, &expected) {
+                                    self.warn("Cannot parent an instance to itself or its descendant");
+                                } else {
+                                    self.warn(format!("{name} expects {expected} (got {got})"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if picking_this && dnd_valid.is_none() {
                     p.ui.painter().rect_filled(v, 2.0, Color32::from_rgb(26, 56, 118));
                     p.ui.painter().rect_stroke(v, 2.0, egui::Stroke::new(1.0, Color32::from_rgb(90, 155, 255)), egui::StrokeKind::Inside);
                 }
-                let can_clear = !ro && name != "Parent" && (mixed || cur.is_some());
+                let can_clear = !ro && !dragging_any && name != "Parent" && (mixed || cur.is_some());
                 let (label_v, clear_clicked) = if can_clear && v.width() > 36.0 {
                     let btn_r = Rect::from_min_max(
                         Pos2::new(v.max.x - 18.0, v.min.y + 1.0),
@@ -1503,7 +1899,6 @@ impl Editor {
                     }
                     edits.push(Edit::Prop(name.to_string(), Variant::Ref(Ref::none())));
                 } else {
-                    let expected = expected_ref_class(class, name);
                     let label = if picking_this {
                         format!("Pick {expected}…")
                     } else if mixed {
@@ -1511,7 +1906,7 @@ impl Editor {
                     } else {
                         value_text(&self.game.doc, &value)
                     };
-                    let text_col = if picking_this {
+                    let text_col = if picking_this || dnd_valid == Some(true) {
                         Color32::from_rgb(180, 215, 255)
                     } else {
                         color
@@ -1566,7 +1961,6 @@ impl Editor {
                             | Variant::Vector3int16(_)
                             | Variant::ContentId(_)
                             | Variant::Content(_)
-                            | Variant::NumberSequence(_)
                     );
                 let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == name);
                 if !editing && matches!(other, Variant::String(_)) {
@@ -1826,6 +2220,263 @@ impl Editor {
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
     }
 
+    /// Opens the floating `NumberSequence` curve editor for `prop` across all
+    /// selected instances that define that property.
+    pub fn open_number_sequence_editor(&mut self, sel: &[Ref], prop: &str) {
+        let targets: Vec<Ref> = sel
+            .iter()
+            .copied()
+            .filter(|&r| self.game.doc.class_of(r).is_some_and(|c| has_prop(&c, prop)))
+            .collect();
+        let Some(&first) = targets.first() else {
+            return;
+        };
+        let class_name = self.game.doc.class_of(first).map(|c| c.to_string()).unwrap_or_default();
+        let instance_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(first)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let fallback = NumberSequence {
+            keypoints: vec![
+                NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+            ],
+        };
+        let default_seq = match doc::class_default(&class_name, prop) {
+            Some(Variant::NumberSequence(s)) => s,
+            _ => fallback,
+        };
+        let current = match self.prop_value(first, &class_name, prop) {
+            Some(Variant::NumberSequence(s)) => s,
+            _ => default_seq.clone(),
+        };
+        self.props.number_seq_editor = Some(crate::number_sequence_editor::NumberSequenceEditor::new(
+            targets,
+            class_name,
+            instance_name,
+            prop.to_string(),
+            &current,
+            default_seq,
+            self.game.doc.journal_end(),
+            self.game.frame_no,
+        ));
+    }
+
+    /// Draws the floating `NumberSequence` curve editor window when open,
+    /// syncing external Undo/Redo changes and committing live/discrete edits.
+    pub fn number_sequence_editor_ui(&mut self, ctx: &egui::Context) {
+        use crate::number_sequence_editor::EditorAction;
+        let Some(mut ed) = self.props.number_seq_editor.take() else {
+            return;
+        };
+        ed.targets.retain(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+        let Some(&primary) = ed.targets.first() else {
+            return;
+        };
+        if let Some(inst) = self.game.doc.dom.get_by_ref(primary) {
+            if inst.class.as_str() != ed.class_name {
+                ed.class_name = inst.class.to_string();
+                ed.set_instance_name(inst.name.clone());
+            } else if inst.name != ed.instance_name {
+                ed.set_instance_name(inst.name.clone());
+            }
+        }
+        let cur_journal = self.game.doc.journal_end();
+        if cur_journal != ed.last_journal && !ed.is_dragging() {
+            if let Some(Variant::NumberSequence(seq)) = self.prop_value(primary, &ed.class_name, &ed.prop) {
+                ed.sync_from_external(&seq);
+            }
+            ed.last_journal = cur_journal;
+        }
+
+        let prop_ustr = ustr(&ed.prop);
+        let targets_snapshot = ed.targets.clone();
+        let doc_ref = &self.game.doc;
+        let out = ed.ui(ctx, self.game.frame_no, || {
+            targets_snapshot
+                .iter()
+                .filter_map(|&r| {
+                    let inst = doc_ref.dom.get_by_ref(r)?;
+                    Some((r, inst.properties.get(&prop_ustr).cloned()))
+                })
+                .collect()
+        });
+
+        match out.action {
+            EditorAction::None => {}
+            EditorAction::Live(seq) => {
+                let val = Variant::NumberSequence(seq);
+                for &r in &ed.targets {
+                    self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDrag { originals, sequence } => {
+                let val = Variant::NumberSequence(sequence);
+                let mut changes = Vec::with_capacity(originals.len());
+                for (r, old) in originals {
+                    if self.game.doc.dom.get_by_ref(r).is_some() {
+                        self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                        changes.push((r, prop_ustr, old, val.clone()));
+                    }
+                }
+                if !changes.is_empty() {
+                    self.game.doc.record_props(&format!("Set {}", ed.prop), changes);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDiscrete(seq) => {
+                let val = Variant::NumberSequence(seq);
+                let changes: Vec<_> = ed
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| self.game.doc.dom.get_by_ref(r).is_some())
+                    .map(|r| (r, prop_ustr, val.clone()))
+                    .collect();
+                if !changes.is_empty() {
+                    self.game.doc.set_props(&format!("Set {}", ed.prop), changes, None);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+        }
+
+        if out.open {
+            self.props.number_seq_editor = Some(ed);
+        }
+    }
+
+    /// Opens the floating `ColorSequence` gradient editor for `prop` across all
+    /// selected instances that define that property.
+    pub fn open_color_sequence_editor(&mut self, sel: &[Ref], prop: &str) {
+        let targets: Vec<Ref> = sel
+            .iter()
+            .copied()
+            .filter(|&r| self.game.doc.class_of(r).is_some_and(|c| has_prop(&c, prop)))
+            .collect();
+        let Some(&first) = targets.first() else {
+            return;
+        };
+        let class_name = self.game.doc.class_of(first).map(|c| c.to_string()).unwrap_or_default();
+        let instance_name = self
+            .game
+            .doc
+            .dom
+            .get_by_ref(first)
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        let fallback = ColorSequence {
+            keypoints: vec![
+                ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+            ],
+        };
+        let default_seq = match doc::class_default(&class_name, prop) {
+            Some(Variant::ColorSequence(s)) => s,
+            _ => fallback,
+        };
+        let current = match self.prop_value(first, &class_name, prop) {
+            Some(Variant::ColorSequence(s)) => s,
+            _ => default_seq,
+        };
+        self.props.color_seq_editor = Some(crate::color_sequence_editor::ColorSequenceEditor::new(
+            targets,
+            class_name,
+            instance_name,
+            prop.to_string(),
+            &current,
+            self.game.doc.journal_end(),
+            self.game.frame_no,
+        ));
+    }
+
+    /// Draws the floating `ColorSequence` gradient editor window when open,
+    /// syncing external Undo/Redo changes and committing live/discrete edits.
+    pub fn color_sequence_editor_ui(&mut self, ctx: &egui::Context) {
+        use crate::color_sequence_editor::EditorAction;
+        let Some(mut ed) = self.props.color_seq_editor.take() else {
+            return;
+        };
+        ed.targets.retain(|r| self.game.doc.dom.get_by_ref(*r).is_some());
+        let Some(&primary) = ed.targets.first() else {
+            return;
+        };
+        if let Some(inst) = self.game.doc.dom.get_by_ref(primary) {
+            if inst.class.as_str() != ed.class_name {
+                ed.class_name = inst.class.to_string();
+                ed.set_instance_name(inst.name.clone());
+            } else if inst.name != ed.instance_name {
+                ed.set_instance_name(inst.name.clone());
+            }
+        }
+        let cur_journal = self.game.doc.journal_end();
+        if cur_journal != ed.last_journal && !ed.is_dragging() {
+            if let Some(Variant::ColorSequence(seq)) = self.prop_value(primary, &ed.class_name, &ed.prop) {
+                ed.sync_from_external(&seq);
+            }
+            ed.last_journal = cur_journal;
+        }
+
+        let prop_ustr = ustr(&ed.prop);
+        let targets_snapshot = ed.targets.clone();
+        let doc_ref = &self.game.doc;
+        let out = ed.ui(ctx, self.game.frame_no, || {
+            targets_snapshot
+                .iter()
+                .filter_map(|&r| {
+                    let inst = doc_ref.dom.get_by_ref(r)?;
+                    Some((r, inst.properties.get(&prop_ustr).cloned()))
+                })
+                .collect()
+        });
+
+        match out.action {
+            EditorAction::None => {}
+            EditorAction::Live(seq) => {
+                let val = Variant::ColorSequence(seq);
+                for &r in &ed.targets {
+                    self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDrag { originals, sequence } => {
+                let val = Variant::ColorSequence(sequence);
+                let mut changes = Vec::with_capacity(originals.len());
+                for (r, old) in originals {
+                    if self.game.doc.dom.get_by_ref(r).is_some() {
+                        self.game.doc.set_prop_live(r, prop_ustr, val.clone());
+                        changes.push((r, prop_ustr, old, val.clone()));
+                    }
+                }
+                if !changes.is_empty() {
+                    self.game.doc.record_props(&format!("Set {}", ed.prop), changes);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+            EditorAction::CommitDiscrete(seq) => {
+                let val = Variant::ColorSequence(seq);
+                let changes: Vec<_> = ed
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&r| self.game.doc.dom.get_by_ref(r).is_some())
+                    .map(|r| (r, prop_ustr, val.clone()))
+                    .collect();
+                if !changes.is_empty() {
+                    self.game.doc.set_props(&format!("Set {}", ed.prop), changes, None);
+                }
+                ed.last_journal = self.game.doc.journal_end();
+            }
+        }
+
+        if out.open {
+            self.props.color_seq_editor = Some(ed);
+        }
+    }
+
     /// The BrickColor popup and the Select Color dialog, when open.
     fn color_editors_ui(&mut self, ctx: &egui::Context, edits: &mut Vec<Edit>) {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
@@ -1853,9 +2504,9 @@ impl Editor {
             }
         }
         if let Some(mut d) = self.props.color_dialog.take() {
-            self.ui_rects.insert("color.dialog", Rect::from_min_size(crate::color_editors::dialog_origin(ctx), crate::color_editors::DIALOG_SIZE));
             let mut custom = self.props.custom_colors;
             let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
+            self.ui_rects.insert("color.dialog", Rect::from_min_size(d.origin(ctx), crate::color_editors::DIALOG_SIZE));
             self.props.custom_colors = custom;
             match out {
                 DialogOut::None => self.props.color_dialog = Some(d),
@@ -1930,6 +2581,9 @@ impl Editor {
                 };
                 cf_of(self.game.doc.prop(pp, "CFrame"))
             }),
+            // An Attachment's CFrame defaults to identity, as Roblox's does.
+            Frame::AttachmentCFrame => Some(cf_of(self.game.doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })),
+            Frame::AttachmentWorldCFrame => rustudio_core::attachment::world(&self.game.doc, r, false),
         }
     }
 
@@ -1942,6 +2596,8 @@ impl Editor {
         };
         if plus {
             self.props.editing = Some(("tag:new".into(), String::new()));
+            self.props.edit_open_frame = self.game.frame_no;
+            crate::android_bridge::show_keyboard_now();
         }
         if self.props.editing.as_ref().is_some_and(|(k, _)| k == "tag:new") {
             let (_, v, _) = Self::cells(p, "tag:new");
@@ -1992,24 +2648,17 @@ impl Editor {
         }
     }
 
+    /// Whether `candidate` can be assigned to `prop` on `targets` expecting `expected_class`.
+    pub fn ref_value_accepts(&self, prop: &str, targets: &[Ref], expected_class: &str, candidate: Ref) -> bool {
+        ref_value_accepts_in_doc(&self.game.doc, prop, targets, expected_class, candidate)
+    }
+
     /// Whether `candidate` can be assigned to the currently active `Variant::Ref` picker.
     pub fn ref_pick_accepts(&self, candidate: Ref) -> bool {
         let Some(pick) = self.props.ref_pick.as_ref() else {
             return false;
         };
-        let Some(class) = self.game.doc.class_of(candidate) else {
-            return false;
-        };
-        if !doc::is_a(&class, &pick.expected_class) {
-            return false;
-        }
-        if pick.prop == "Parent" {
-            // Reject reparenting an instance into itself or any of its descendants.
-            if pick.targets.iter().any(|&t| t == candidate || self.game.doc.is_ancestor(t, candidate)) {
-                return false;
-            }
-        }
-        true
+        self.ref_value_accepts(&pick.prop, &pick.targets, &pick.expected_class, candidate)
     }
 
     /// Completes the active `Variant::Ref` picker with `picked`, keeping selection intact.
@@ -2027,13 +2676,18 @@ impl Editor {
             }
             return n > 0;
         }
-        let changes: Vec<_> = pick
-            .targets
-            .iter()
-            .copied()
-            .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| has_prop(&c, &pick.prop)))
-            .map(|r| (r, ustr(&pick.prop), Variant::Ref(picked)))
-            .collect();
+        let mut changes = Vec::new();
+        for &r in &pick.targets {
+            let Some(c) = self.game.doc.class_of(r) else { continue };
+            if !has_prop(&c, &pick.prop) {
+                continue;
+            }
+            if c.as_str() == "WeldConstraint" && matches!(pick.prop.as_str(), "Part0" | "Part1") {
+                changes.extend(weld_constraint_part_changes(&self.game.doc, r, &pick.prop, picked));
+            } else {
+                changes.push((r, ustr(&pick.prop), Variant::Ref(picked)));
+            }
+        }
         if !changes.is_empty() {
             self.game.doc.set_props(&format!("Set {}", pick.prop), changes, None);
             true
@@ -2049,7 +2703,9 @@ impl Editor {
                     if target.is_some()
                         && !sel.iter().any(|&t| t == target || self.game.doc.is_ancestor(t, target))
                     {
-                        self.game.doc.reparent(sel, target);
+                        if self.game.doc.reparent(sel, target) > 0 {
+                            self.explorer.expanded.insert(target);
+                        }
                     }
                 }
                 Edit::Prop(name, v) if name == "Name" => {
@@ -2100,6 +2756,29 @@ impl Editor {
                         })
                         .collect();
                     self.game.doc.set_props("Set Enabled", changes, None);
+                }
+                // Writing WeldConstraint.Part0 / Part1 (drag-and-drop or × clear)
+                // keeps Part0Internal / Part1Internal, CFrame0, and State bit 2 in sync.
+                Edit::Prop(name, Variant::Ref(target))
+                    if matches!(name.as_str(), "Part0" | "Part1")
+                        && self.game.doc.class_of(first).as_deref() == Some("WeldConstraint") =>
+                {
+                    let mut changes = Vec::new();
+                    for &r in sel {
+                        if self.game.doc.class_of(r).as_deref() == Some("WeldConstraint") {
+                            changes.extend(weld_constraint_part_changes(&self.game.doc, r, &name, target));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    }
+                }
+                // Changing CollisionFidelity on a MeshPart also recomputes its
+                // stored CSGPHS v8 PhysicalConfigData + Unscaled* mass/inertia
+                // properties when mesh bytes are locally available (or Box).
+                Edit::Prop(name, Variant::Enum(e)) if name == "CollisionFidelity" => {
+                    let changes = collision_fidelity_prop_changes(&self.game.doc, sel, e);
+                    self.game.doc.set_props("Set CollisionFidelity", changes, None);
                 }
                 // Ticking CustomPhysicalProperties starts from Plastic's values
                 // (density 0.7, friction 0.3, elasticity 0.5, weights 1).
@@ -2159,6 +2838,21 @@ impl Editor {
                     }
                     self.game.doc.set_props(&format!("Set {name}"), changes, None);
                 }
+                // An Attachment's axes are not stored: setting one turns the
+                // attachment's CFrame (attachment_axis_change).
+                Edit::Prop(name, Variant::Vector3(v))
+                    if matches!(name.as_str(), "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis")
+                        && self.game.doc.class_of(first).is_some_and(|c| doc::is_a(&c, "Attachment")) =>
+                {
+                    let v = rustudio_core::math::v3(v);
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .filter_map(|&r| self.attachment_axis_change(r, &name, v))
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    }
+                }
                 Edit::Prop(name, v) => {
                     let targets: Vec<Ref> = sel
                         .iter()
@@ -2169,6 +2863,29 @@ impl Editor {
                     self.game.doc.set_props(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
                 }
                 Edit::SubProp(name, sub) => {
+                    // A per-component edit (X / Y / Z under the row) of an
+                    // Attachment axis turns the CFrame too, not a stored prop.
+                    let attachment_axis = matches!(name.as_str(), "Axis" | "SecondaryAxis" | "WorldAxis" | "WorldSecondaryAxis")
+                        && self.game.doc.class_of(first).is_some_and(|c| doc::is_a(&c, "Attachment"));
+                    if attachment_axis {
+                        let changes: Vec<_> = sel
+                            .iter()
+                            .filter_map(|&r| {
+                                let c = self.game.doc.class_of(r)?;
+                                if !doc::is_a(&c, "Attachment") {
+                                    return None;
+                                }
+                                let Variant::Vector3(nv) = self.prop_value(r, &c, &name).and_then(|old| sub.apply(&old))? else {
+                                    return None;
+                                };
+                                self.attachment_axis_change(r, &name, rustudio_core::math::v3(nv))
+                            })
+                            .collect();
+                        if !changes.is_empty() {
+                            self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                        }
+                        continue;
+                    }
                     let mut changes = Vec::new();
                     for &r in sel {
                         let Some(c) = self.game.doc.class_of(r).map(|s| s.to_string()) else { continue };
@@ -2245,7 +2962,35 @@ impl Editor {
                 changes.push((r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe()))));
                 self.game.doc.set_props("Set Origin", changes, None);
             }
+            Frame::AttachmentCFrame => self.game.doc.set_props("Set CFrame", vec![(r, ustr("CFrame"), cf(&new))], None),
+            Frame::AttachmentWorldCFrame => {
+                // WorldCFrame is the parent part's frame (with the Bones above
+                // it) × the stored local CFrame; write the local part.
+                let parent = rustudio_core::attachment::parent(&self.game.doc, r, true)
+                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                let local = mul(&parent.inverse(), &new);
+                self.game.doc.set_props("Set WorldCFrame", vec![(r, ustr("CFrame"), cf(&local))], None);
+            }
         }
+    }
+
+    /// The `CFrame` change that sets `Attachment.Axis` / `SecondaryAxis` (or
+    /// their World versions), the same rule as the Lua runtime's setter
+    /// (crates/rustudio-engine/src/runtime.rs): Axis becomes the X axis and
+    /// the old Y is made perpendicular to it (Z = X × Y); SecondaryAxis
+    /// keeps X and takes Y perpendicular to it. A zero vector changes
+    /// nothing.
+    fn attachment_axis_change(&self, r: Ref, name: &str, v: Vec3) -> Option<(Ref, rbx_dom_weak::Ustr, Variant)> {
+        let doc = &self.game.doc;
+        if !doc.class_of(r).is_some_and(|c| doc::is_a(&c, "Attachment")) {
+            return None;
+        }
+        let local_cf = cf_of(doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        let parent = rustudio_core::attachment::parent(doc, r, true)
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+        let v = if name.starts_with("World") { parent.rot.transpose() * v } else { v };
+        let rot = attachment_rot_after_axis(local_cf.rot, v, name.ends_with("SecondaryAxis"));
+        Some((r, ustr("CFrame"), Variant::CFrame(Xform { pos: local_cf.pos, rot }.to_cframe())))
     }
 }
 
@@ -2279,6 +3024,7 @@ fn text_cell_on(
         if clicked && !ro {
             props.editing = Some((key.to_string(), shown.to_string()));
             props.select_all_pending = true;
+            props.edit_open_frame = frame_no;
             let mut st = egui::text_edit::TextEditState::default();
             st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(shown.chars().count()))));
             st.store(&ctx, eid);
@@ -2286,6 +3032,7 @@ fn text_cell_on(
             // (and `owns_ime_events(eid)`) is already true — egui 0.36
             // collapses any non-empty cursor selection when `!owns_ime_events`.
             ctx.memory_mut(|m| m.request_focus(eid));
+            crate::android_bridge::show_keyboard_now();
             props.drag = None;
             props.edit_layout = None;
             ctx.request_repaint();
@@ -2293,6 +3040,22 @@ fn text_cell_on(
         return None;
     }
     let mut text = props.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let cell_hit = |q: Pos2| {
+        v.contains(q)
+            || props
+                .edit_layout
+                .as_ref()
+                .is_some_and(|l| l.0 == key && l.3.contains(q))
+    };
+    let clicked_outside = pressed && frame_no > props.edit_open_frame && pos.is_some_and(|q| !cell_hit(q));
+    if clicked_outside {
+        props.editing = None;
+        props.select_all_pending = false;
+        ctx.memory_mut(|m| m.surrender_focus(eid));
+        return Some(text);
+    }
+    let clicked_inside = pressed && pos.is_some_and(cell_hit);
     let n = text.chars().count();
     if props.select_all_pending {
         let mut st = egui::text_edit::TextEditState::load(&ctx, eid).unwrap_or_default();
@@ -2303,39 +3066,42 @@ fn text_cell_on(
         }
     }
     // Selection from the pointer, worked out against last frame's layout
-    // so this frame already paints it.
+    // so this frame already paints it. (Desktop only; mobile lets TextEdit
+    // handle touch caret/selection directly so keyboard & taps stay responsive.)
     let mut sel: Option<(usize, usize)> = None;
-    if let Some((_, galley, gpos, rect)) = props.edit_layout.clone().filter(|l| l.0 == key) {
-        let char_at = |q: Pos2| usize::from(galley.cursor_from_pos(q - gpos).index).min(n);
-        match (pos, props.drag) {
-            (Some(q), _) if pressed && rect.contains(q) => {
-                let c = char_at(q);
-                let (a, b) = match props.press_count {
-                    1 if shift => {
-                        let anchor = egui::text_edit::TextEditState::load(&ctx, eid)
-                            .and_then(|s| s.cursor.char_range())
-                            .map_or(c, |r| usize::from(r.secondary.index));
-                        (anchor, c)
-                    }
-                    1 => (c, c),
-                    2 => word_bounds(&text, c),
-                    _ => (0, n),
-                };
-                props.drag = Some((props.press_count, a, b));
-                sel = Some((a, b));
+    if !mobile {
+        if let Some((_, galley, gpos, rect)) = props.edit_layout.clone().filter(|l| l.0 == key) {
+            let char_at = |q: Pos2| usize::from(galley.cursor_from_pos(q - gpos).index).min(n);
+            match (pos, props.drag) {
+                (Some(q), _) if pressed && rect.contains(q) => {
+                    let c = char_at(q);
+                    let (a, b) = match props.press_count {
+                        1 if shift => {
+                            let anchor = egui::text_edit::TextEditState::load(&ctx, eid)
+                                .and_then(|s| s.cursor.char_range())
+                                .map_or(c, |r| usize::from(r.secondary.index));
+                            (anchor, c)
+                        }
+                        1 => (c, c),
+                        2 => word_bounds(&text, c),
+                        _ => (0, n),
+                    };
+                    props.drag = Some((props.press_count, a, b));
+                    sel = Some((a, b));
+                }
+                (Some(q), Some((mode, a, b))) if down && !pressed => {
+                    let c = char_at(q);
+                    sel = Some(match mode {
+                        1 => (a, c),
+                        2 => {
+                            let (wa, wb) = word_bounds(&text, c);
+                            if wa < a { (b, wa) } else { (a, wb.max(b)) }
+                        }
+                        _ => (0, n),
+                    });
+                }
+                _ => {}
             }
-            (Some(q), Some((mode, a, b))) if down && !pressed => {
-                let c = char_at(q);
-                sel = Some(match mode {
-                    1 => (a, c),
-                    2 => {
-                        let (wa, wb) = word_bounds(&text, c);
-                        if wa < a { (b, wa) } else { (a, wb.max(b)) }
-                    }
-                    _ => (0, n),
-                });
-            }
-            _ => {}
         }
     }
     if !down {
@@ -2353,27 +3119,25 @@ fn text_cell_on(
         })
         .inner;
     let resp = out.response.response.clone();
-    // The soft keyboard came up (or changed) under the panel: the row
-    // being typed into scrolls into the room left above it.
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    crate::android::keyboard::reveal_cursor(p.ui, &out);
-    // Sits over the edit box so egui's own click handling never runs.
-    p.ui.interact(resp.rect, eid.with("mouse"), egui::Sense::CLICK | egui::Sense::DRAG).on_hover_cursor(egui::CursorIcon::Text);
+    if !mobile {
+        // Sits over the edit box so egui's own click handling never runs on desktop.
+        p.ui.interact(resp.rect, eid.with("mouse"), egui::Sense::CLICK | egui::Sense::DRAG).on_hover_cursor(egui::CursorIcon::Text);
+    } else if clicked_inside || resp.clicked() {
+        crate::android_bridge::show_keyboard_now();
+    }
     props.edit_layout = Some((key.to_string(), out.galley.clone(), out.galley_pos, resp.rect));
-    // Asked only while lacking, and not back from a loss (which ends
-    // the edit below): egui counts a request as an IME interruption,
-    // which hides and shows a soft keyboard again, and a keyboard the
-    // user hid releases the focus (android/keyboard.rs).
-    if !resp.has_focus() && !resp.lost_focus() {
+    let keep_focus = frame_no <= props.edit_open_frame + 1 || props.select_all_pending || clicked_inside;
+    if keep_focus {
         resp.request_focus();
     }
     let (enter, esc) = p.ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if esc {
         props.editing = None;
         props.select_all_pending = false;
+        ctx.memory_mut(|m| m.surrender_focus(eid));
         return None;
     }
-    if enter || resp.lost_focus() {
+    if enter || (!keep_focus && resp.lost_focus()) {
         props.editing = None;
         props.select_all_pending = false;
         return Some(text);
@@ -2429,6 +3193,14 @@ fn variant_eq(a: &Variant, b: &Variant) -> bool {
             (x.min.x - y.min.x).abs() < EPS && (x.min.y - y.min.y).abs() < EPS && (x.max.x - y.max.x).abs() < EPS && (x.max.y - y.max.y).abs() < EPS
         }
         (Variant::NumberRange(x), Variant::NumberRange(y)) => (x.min - y.min).abs() < EPS && (x.max - y.max).abs() < EPS,
+        (Variant::NumberSequence(x), Variant::NumberSequence(y)) => {
+            x.keypoints.len() == y.keypoints.len()
+                && x.keypoints.iter().zip(y.keypoints.iter()).all(|(a, b)| {
+                    (a.time - b.time).abs() < EPS
+                        && (a.value - b.value).abs() < EPS
+                        && (a.envelope - b.envelope).abs() < EPS
+                })
+        }
         (Variant::Color3(x), Variant::Color3(y)) => (x.r - y.r).abs() < 0.002 && (x.g - y.g).abs() < 0.002 && (x.b - y.b).abs() < 0.002,
         (Variant::Color3uint8(x), Variant::Color3uint8(y)) => x == y,
         (Variant::Color3(x), Variant::Color3uint8(y)) | (Variant::Color3uint8(y), Variant::Color3(x)) => {
@@ -2646,7 +3418,7 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
             let nums: Vec<f32> = t
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|x| !x.is_empty())
-                .map(|x| x.parse::<f32>().ok())
+                .map(|x| x.parse::<f32>().ok().filter(|v| v.is_finite()))
                 .collect::<Option<_>>()?;
             match nums.len() {
                 1 => Variant::NumberSequence(NumberSequence {
@@ -2676,8 +3448,120 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
     })
 }
 
+fn ref_value_accepts_in_doc(
+    doc: &doc::Document,
+    prop: &str,
+    targets: &[Ref],
+    expected_class: &str,
+    candidate: Ref,
+) -> bool {
+    let Some(class) = doc.class_of(candidate) else {
+        return false;
+    };
+    if !doc::is_a(&class, expected_class) {
+        return false;
+    }
+    if prop == "Parent" {
+        // Reject reparenting an instance into itself or any of its descendants.
+        if targets.iter().any(|&t| t == candidate || doc.is_ancestor(t, candidate)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collision_fidelity_prop_changes(
+    doc: &doc::Document,
+    sel: &[Ref],
+    e: Enum,
+) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
+    let doc_dir = doc.path.as_deref().and_then(|p| p.parent());
+    let fid = e.to_u32();
+    let mut changes = Vec::new();
+    for &r in sel {
+        let Some(c) = doc.class_of(r) else {
+            continue;
+        };
+        if !has_prop(&c, "CollisionFidelity") {
+            continue;
+        }
+        changes.push((r, ustr("CollisionFidelity"), Variant::Enum(e)));
+        if !doc::is_a(&c, "MeshPart") {
+            continue;
+        }
+        let size = match doc.prop(r, "InitialSize").or_else(|| doc.prop(r, "Size")) {
+            Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+            _ => Vec3::ONE,
+        };
+        let cfg = if fid == rustudio_physics::physics_mesh::FIDELITY_BOX {
+            Some(rustudio_physics::physics_mesh::build_box_physical_config(size))
+        } else {
+            let mesh_id = doc::content_string(doc.prop(r, "MeshId"))
+                .filter(|s| !s.is_empty())
+                .or_else(|| doc::content_string(doc.prop(r, "MeshContent")).filter(|s| !s.is_empty()));
+            mesh_id
+                .as_deref()
+                .and_then(|id| rustudio_core::assets::cached_bytes(id, doc_dir))
+                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
+                .map(|m| rustudio_physics::physics_mesh::build_physical_config(&m.positions, size, fid))
+        };
+        if let Some(cfg) = cfg {
+            for (k, v) in cfg.dom_properties() {
+                changes.push((r, k, v));
+            }
+        }
+    }
+    changes
+}
+
 #[cfg(test)]
 mod tests {
+    /// Attachment Axis / SecondaryAxis edits turn the frame the same way the
+    /// Lua runtime does (runtime.rs): Axis = new X, Y kept perpendicular; a
+    /// SecondaryAxis parallel to X is ignored; Z = X × Y.
+    #[test]
+    fn attachment_axis_edits_turn_the_frame() {
+        use glam::{Mat3, Vec3};
+        let id = Mat3::IDENTITY;
+        let x = Vec3::X;
+        let y = Vec3::Y;
+
+        // Axis to +Y: X = +Y, the old Y is parallel so Z (0,0,1) × X gives
+        // the new Y = (-1, 0, 0), and Z = X × Y = (0, 0, 1).
+        let r = super::attachment_rot_after_axis(id, y, false);
+        assert!((r.x_axis - y).length() < 1e-5);
+        assert!((r.y_axis - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((r.z_axis - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-5);
+
+        // Axis (-1, 0, 0): X flips, Y stays +Y, Z flips (still right-handed).
+        let r = super::attachment_rot_after_axis(id, -x, false);
+        assert!((r.x_axis + x).length() < 1e-5);
+        assert!((r.y_axis - y).length() < 1e-5);
+        assert!((r.z_axis + Vec3::Z).length() < 1e-5);
+
+        // SecondaryAxis (-1, 0, 0) is parallel to X: no change.
+        let r = super::attachment_rot_after_axis(id, -x, true);
+        assert!((r.x_axis - x).length() < 1e-5);
+        assert!((r.y_axis - y).length() < 1e-5);
+
+        // SecondaryAxis (0, 0, 1): Y becomes +Z, Z = X × Y = -Y.
+        let r = super::attachment_rot_after_axis(id, Vec3::Z, true);
+        assert!((r.y_axis - Vec3::Z).length() < 1e-5);
+        assert!((r.z_axis + y).length() < 1e-5);
+
+        // A zero vector changes nothing.
+        assert_eq!(super::attachment_rot_after_axis(id, Vec3::ZERO, false), id);
+        assert_eq!(super::attachment_rot_after_axis(id, Vec3::ZERO, true), id);
+
+        // A rotated starting frame: the new X is the vector, Y perpendicular.
+        let start = Mat3::from_rotation_y(0.7);
+        let v = Vec3::new(0.3, 1.0, -0.2).normalize();
+        let r = super::attachment_rot_after_axis(start, v, false);
+        assert!((r.x_axis - v).length() < 1e-5);
+        assert!(r.y_axis.dot(v).abs() < 1e-5);
+        assert!((r.x_axis.cross(r.y_axis) - r.z_axis).length() < 1e-5);
+    }
+
     #[test]
     fn single_number_fills_vector() {
         assert_eq!(super::parse_nums("0", 3), Some(vec![0.0; 3]));
@@ -2871,5 +3755,128 @@ mod tests {
             assert_eq!(super::expected_ref_class("Beam", "Attachment0"), "Attachment");
             assert_eq!(super::expected_ref_class("Model", "PrimaryPart"), "BasePart");
         }
+    }
+
+    #[test]
+    fn ref_value_accepts_checks_class_and_parent_cycles() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("P"));
+        let att = doc.dom.insert(part, InstanceBuilder::new("Attachment").with_name("A"));
+        let rope = doc.dom.insert(part, InstanceBuilder::new("RopeConstraint").with_name("R"));
+        let folder = doc.dom.insert(ws, InstanceBuilder::new("Folder").with_name("F"));
+
+        // Attachment1 accepts Attachment, rejects Part/Folder.
+        assert!(super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", att));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", part));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Attachment1", &[rope], "Attachment", folder));
+
+        // Parent rejects self and descendants, accepts unrelated Folder.
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", part));
+        assert!(!super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", att));
+        assert!(super::ref_value_accepts_in_doc(&doc, "Parent", &[part], "Instance", folder));
+    }
+
+    #[test]
+    fn collision_fidelity_updates_physical_config_data() {
+        use rbx_dom_weak::types::{Enum, Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_physics::physics_mesh::{
+            self, Geometry, FIDELITY_BOX, FIDELITY_DEFAULT, FIDELITY_HULL, FIDELITY_PRECISE,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let mesh_id = "rbxtemp://test-prop-fidelity-lprism";
+        rustudio_core::assets::register_generated(
+            mesh_id,
+            rustudio_physics::collision::l_prism_obj().into_bytes(),
+        );
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("L")
+                .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0)))
+                .with_property("Size", Variant::Vector3(Vector3::new(8.0, 8.0, 8.0))),
+        );
+
+        for fid in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_DEFAULT, FIDELITY_PRECISE] {
+            let changes = super::collision_fidelity_prop_changes(&doc, &[mp], Enum::from_u32(fid));
+            let map: std::collections::HashMap<_, _> =
+                changes.into_iter().map(|(_, k, v)| (k.as_str().to_string(), v)).collect();
+            assert_eq!(map.get("CollisionFidelity"), Some(&Variant::Enum(Enum::from_u32(fid))));
+            let Some(Variant::SharedString(ss)) = map.get("PhysicalConfigData") else {
+                panic!("missing PhysicalConfigData for fid={fid}");
+            };
+            let decoded = physics_mesh::decode(ss.data()).expect("decode PhysicalConfigData");
+            if fid == FIDELITY_BOX {
+                assert!(matches!(decoded, Geometry::Block));
+            } else {
+                let Geometry::Pieces(p) = decoded else { panic!("expected Pieces for fid={fid}") };
+                assert_eq!(p.fidelity, fid);
+                assert!(!p.hulls.is_empty());
+            }
+            assert!(matches!(map.get("UnscaledVolume"), Some(Variant::Float32(v)) if *v > 0.0));
+            assert!(matches!(map.get("UnscaledCofm"), Some(Variant::Vector3(_))));
+            assert!(matches!(map.get("UnscaledVolInertiaDiags"), Some(Variant::Vector3(_))));
+            assert!(matches!(map.get("UnscaledVolInertiaOffDiags"), Some(Variant::Vector3(_))));
+        }
+
+        // Uncached remote mesh: Box still succeeds; Hull skips PhysicalConfigData gracefully.
+        let uncached = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Uncached")
+                .with_property("MeshId", Variant::ContentId("rbxassetid://999999999991".into()))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(2.0, 2.0, 2.0))),
+        );
+        let changes_box = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_BOX));
+        assert!(changes_box.iter().any(|(_, k, _)| k.as_str() == "PhysicalConfigData"));
+        let changes_hull = super::collision_fidelity_prop_changes(&doc, &[uncached], Enum::from_u32(FIDELITY_HULL));
+        assert_eq!(changes_hull.len(), 1);
+        assert_eq!(changes_hull[0].1.as_str(), "CollisionFidelity");
+    }
+
+    #[test]
+    fn number_sequence_variant_eq_formatting_and_parsing() {
+        use rbx_dom_weak::types::{NumberSequence, NumberSequenceKeypoint, Variant};
+        let doc = rustudio_core::doc::Document::new_place();
+        let seq = |kps: &[(f32, f32, f32)]| {
+            Variant::NumberSequence(NumberSequence {
+                keypoints: kps.iter().map(|&(t, v, e)| NumberSequenceKeypoint::new(t, v, e)).collect(),
+            })
+        };
+
+        // Epsilon comparison in variant_eq.
+        let a = seq(&[(0.0, 1.0, 0.2), (1.0, 2.0, 0.0)]);
+        let b = seq(&[(0.0, 1.0 + 1e-6, 0.2 - 1e-6), (1.0, 2.0 + 1e-6, 0.0)]);
+        let diff_val = seq(&[(0.0, 1.01, 0.2), (1.0, 2.0, 0.0)]);
+        let diff_env = seq(&[(0.0, 1.0, 0.25), (1.0, 2.0, 0.0)]);
+        let diff_len = seq(&[(0.0, 1.0, 0.2), (0.5, 1.5, 0.0), (1.0, 2.0, 0.0)]);
+        assert!(super::variant_eq(&a, &b));
+        assert!(!super::variant_eq(&a, &diff_val));
+        assert!(!super::variant_eq(&a, &diff_env));
+        assert!(!super::variant_eq(&a, &diff_len));
+
+        // Formatting: constant 2-point zero-envelope -> number; envelope or ramp or 3+ -> "<NumberSequence>".
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.25, 0.0), (1.0, 0.25, 0.0)])), "0.25");
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.25, 0.1), (1.0, 0.25, 0.0)])), "<NumberSequence>");
+        assert_eq!(super::value_text(&doc, &seq(&[(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)])), "<NumberSequence>");
+        assert_eq!(
+            super::value_text(&doc, &seq(&[(0.0, 1.0, 0.0), (0.5, 1.0, 0.0), (1.0, 1.0, 0.0)])),
+            "<NumberSequence>"
+        );
+
+        // Parsing: 1 number -> constant; 2 numbers -> linear ramp; invalid / NaN / 3+ -> None.
+        let ns_old = seq(&[]);
+        assert_eq!(super::parse_like(&ns_old, "2.5"), Some(seq(&[(0.0, 2.5, 0.0), (1.0, 2.5, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "0, 1"), Some(seq(&[(0.0, 0.0, 0.0), (1.0, 1.0, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "0.2 0.8"), Some(seq(&[(0.0, 0.2, 0.0), (1.0, 0.8, 0.0)])));
+        assert_eq!(super::parse_like(&ns_old, "1, 2, 3"), None);
+        assert_eq!(super::parse_like(&ns_old, "NaN"), None);
+        assert_eq!(super::parse_like(&ns_old, "inf"), None);
+        assert_eq!(super::parse_like(&ns_old, "<NumberSequence>"), None);
     }
 }

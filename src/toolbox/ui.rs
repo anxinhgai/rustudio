@@ -515,7 +515,14 @@ impl Editor {
     /// (across hiding and restarts) and reports when the end is near.
     fn scroll_view(&mut self, ui: &mut egui::Ui, add: impl FnOnce(&mut Self, &mut egui::Ui, Rect) -> ()) -> bool {
         let key = self.view_key();
-        let mut sa = egui::ScrollArea::vertical().id_salt(("tbscroll", key.clone())).auto_shrink([false, false]);
+        let mut sa = egui::ScrollArea::vertical()
+            .id_salt(("tbscroll", key.clone()))
+            .scroll_source(egui::scroll_area::ScrollSource {
+                scroll_bar: true,
+                drag: egui::scroll_area::DragScroll::Never,
+                mouse_wheel: true,
+            })
+            .auto_shrink([false, false]);
         if self.toolbox.ui.scroll_to_top {
             sa = sa.vertical_scroll_offset(0.0);
             self.toolbox.ui.scroll_to_top = false;
@@ -577,22 +584,24 @@ impl Editor {
         let (n, cell) = lane_cards(w);
         self.toolbox.ui.layout.lane_cards = n;
         let ids: Vec<u64> = l.ids.iter().copied().take(n).collect();
-        ui.horizontal(|ui| {
-            if ids.is_empty() {
-                if let Some(e) = &l.error {
-                    ui.colored_label(theme::ERROR, e.describe());
-                } else if l.loading {
-                    for _ in 0..n {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, cell + 44.0), Sense::hover());
-                        skeleton(ui, Rect::from_min_size(r.min, Vec2::splat(cell)));
+        ui.push_id(("tbswimlane", title), |ui| {
+            ui.horizontal(|ui| {
+                if ids.is_empty() {
+                    if let Some(e) = &l.error {
+                        ui.colored_label(theme::ERROR, e.describe());
+                    } else if l.loading {
+                        for _ in 0..n {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(cell, cell + 44.0), Sense::empty());
+                            skeleton(ui, Rect::from_min_size(r.min, Vec2::splat(cell)));
+                        }
+                    } else {
+                        ui.colored_label(theme::TEXT_DIM, "Nothing here yet.");
                     }
-                } else {
-                    ui.colored_label(theme::TEXT_DIM, "Nothing here yet.");
                 }
-            }
-            for id in ids {
-                self.card(ui, id, cell, true, cmds);
-            }
+                for id in ids {
+                    self.card(ui, id, cell, true, cmds);
+                }
+            });
         });
     }
 
@@ -881,23 +890,25 @@ impl Editor {
             ui.add_space(first as f32 * row_h);
         }
         for row in first..last {
-            ui.horizontal(|ui| {
-                ui.set_height(row_h - 2.0);
-                for c in 0..cols {
-                    let i = row * cols + c;
-                    if i < n {
-                        let id = l.ids[i];
-                        if audio {
-                            self.audio_row(ui, id, w, i, cmds);
-                        } else {
-                            self.card(ui, id, cell, false, cmds);
+            ui.push_id(row, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(row_h - 2.0);
+                    for c in 0..cols {
+                        let i = row * cols + c;
+                        if i < n {
+                            let id = l.ids[i];
+                            if audio {
+                                self.audio_row(ui, id, w, i, cmds);
+                            } else {
+                                self.card(ui, id, cell, false, cmds);
+                            }
+                            drawn += 1;
+                        } else if i < n + skel {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(cell, row_h - 8.0), Sense::empty());
+                            skeleton(ui, Rect::from_min_size(r.min, if audio { Vec2::new(cell, 46.0) } else { Vec2::splat(cell) }));
                         }
-                        drawn += 1;
-                    } else if i < n + skel {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, row_h - 8.0), Sense::hover());
-                        skeleton(ui, Rect::from_min_size(r.min, if audio { Vec2::new(cell, 46.0) } else { Vec2::splat(cell) }));
                     }
-                }
+                });
             });
         }
         if last < rows {
@@ -926,12 +937,19 @@ impl Editor {
     fn card(&mut self, ui: &mut egui::Ui, id: u64, cell: f32, small: bool, cmds: &mut Vec<Cmd>) {
         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
         let h = cell + 44.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, h), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, h), Sense::empty());
         if !ui.is_rect_visible(r) {
             return;
         }
-        let resp = ui.interact(r, ui.id().with(("tbcard", id, small)), Sense::click_and_drag());
-        let hovered = resp.hovered() || resp.dragged() || self.toolbox.ui.force_hover == Some(id);
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let resp = ui.interact(
+            r,
+            ui.id().with(("tbcard", id, small)),
+            if mobile { Sense::click() } else { Sense::click_and_drag() },
+        );
+        let hovered = (!mobile && (resp.hovered() || (!small && ui.rect_contains_pointer(r))))
+            || resp.dragged()
+            || self.toolbox.ui.force_hover == Some(id);
         let thumb_r = Rect::from_min_size(r.min, Vec2::splat(cell));
         ui.painter().rect_filled(thumb_r, 6.0, if hovered { TILE_HOVER } else { TILE });
         self.paint_thumb(ui, id, thumb_r.shrink(cell * 0.06), thumbs::SIZE);
@@ -942,7 +960,7 @@ impl Editor {
             icon(ui.painter(), br.shrink(2.0), "code", Color32::WHITE);
         }
         let mut y = thumb_r.max.y + 4.0;
-        let verified = a.creator.verified;
+        let unverified = a.detailed && !a.creator.verified && !a.creator.name.is_empty();
         let name = if a.name.is_empty() { "…".to_string() } else { a.name.clone() };
         let g = clipped(ui, &name, FontId::proportional(12.5), LINK, cell, 2);
         let gh = g.size().y;
@@ -951,11 +969,13 @@ impl Editor {
         // (Studio's decal / video / font cards show no price line)
         let price = if matches!(Kind::from_asset_type(a.type_id), Some(Kind::Decal | Kind::Video | Kind::Font)) { String::new() } else { a.price.label(true) };
         ui.painter().text(Pos2::new(r.min.x + 2.0, y), Align2::LEFT_TOP, &price, FontId::proportional(11.5), theme::TEXT);
+        let mut mag_hovered = false;
         if hovered && !small {
             // Studio's hover: a border, the magnifier, creator and votes.
             ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
             let mr = Rect::from_min_size(Pos2::new(thumb_r.max.x - 26.0, thumb_r.min.y + 2.0), Vec2::splat(24.0));
             let m = ui.interact(mr, ui.id().with(("tbmag", id)), Sense::click());
+            mag_hovered = m.hovered();
             ui.painter().rect_filled(mr, 4.0, if m.hovered() { theme::SELECT_BG } else { Color32::from_black_alpha(140) });
             icon(ui.painter(), mr.shrink(4.0), "zoom-in", Color32::WHITE);
             if m.clicked() {
@@ -966,10 +986,10 @@ impl Editor {
             let extra = Rect::from_min_size(Pos2::new(r.min.x - 2.0, r.max.y + 2.0), Vec2::new(cell + 4.0, 36.0));
             let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.id().with(("tbhover", id))));
             p.rect(extra, 4.0, theme::PANEL, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Inside);
-            let cn = clipped(ui, &a.creator.name, FontId::proportional(11.5), LINK, cell - 18.0, 1);
+            let cn = clipped(ui, &a.creator.name, FontId::proportional(11.5), LINK, cell - if unverified { 24.0 } else { 12.0 }, 1);
             p.galley(extra.min + Vec2::new(6.0, 3.0), cn.clone(), LINK);
-            if verified {
-                icon(&p, Rect::from_min_size(extra.min + Vec2::new(8.0 + cn.size().x, 3.0), Vec2::splat(12.0)), "rosette-discount-check-filled", LINK);
+            if unverified {
+                icon(&p, Rect::from_min_size(extra.min + Vec2::new(8.0 + cn.size().x, 3.0), Vec2::splat(12.0)), "alert-triangle", theme::WARN);
             }
             if let Some(pct) = a.votes.percent.filter(|_| a.votes.show) {
                 icon(&p, Rect::from_min_size(extra.min + Vec2::new(6.0, 19.0), Vec2::splat(12.0)), "thumb-up-filled", GOOD);
@@ -978,27 +998,52 @@ impl Editor {
             }
         }
         self.toolbox.ui.card_rects.push((id, resp.rect));
-        if resp.drag_started() {
+        if !mobile
+            && (resp.drag_started_by(egui::PointerButton::Primary)
+                || (resp.dragged_by(egui::PointerButton::Primary)
+                    && !egui::DragAndDrop::has_any_payload(ui.ctx())))
+        {
             egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(id));
         }
-        if resp.clicked() {
+        if !mobile {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if resp.hovered() && !mag_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        let clean_tap = !mobile
+            || ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .zip(i.pointer.interact_pos())
+                    .is_none_or(|(a, b)| a.distance(b) < 8.0)
+            });
+        if resp.clicked() && clean_tap && !mag_hovered {
             cmds.push(Cmd::Insert(id));
         }
         if resp.secondary_clicked() {
             cmds.push(Cmd::Open(id));
         }
-        resp.on_hover_text_at_pointer(if a.kind_name().is_empty() { name } else { format!("{name}\n{}", a.kind_name()) });
+        if !mobile {
+            resp.on_hover_text_at_pointer(if a.kind_name().is_empty() { name } else { format!("{name}\n{}", a.kind_name()) });
+        }
     }
 
     /// One row of Studio's audio table: icon (music note / waveform, the
     /// play button), Name, Creator, Tags (genre), Length; alternate rows shaded.
     fn audio_row(&mut self, ui: &mut egui::Ui, id: u64, w: f32, index: usize, cmds: &mut Vec<Cmd>) {
         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::empty());
         if !ui.is_rect_visible(r) {
             return;
         }
-        let resp = ui.interact(r, ui.id().with(("tbaudiorow", id)), Sense::click_and_drag());
+        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let resp = ui.interact(
+            r,
+            ui.id().with(("tbaudiorow", id, index)),
+            if mobile { Sense::click() } else { Sense::click_and_drag() },
+        );
         let bg = if resp.hovered() { TILE_HOVER } else if index % 2 == 0 { TILE } else { theme::PANEL };
         ui.painter().rect_filled(r, 0.0, bg);
         let cols = audio_cols(w);
@@ -1032,10 +1077,28 @@ impl Editor {
             }
         }
         self.toolbox.ui.card_rects.push((id, resp.rect));
-        if resp.drag_started() {
+        if !mobile
+            && (resp.drag_started_by(egui::PointerButton::Primary)
+                || (resp.dragged_by(egui::PointerButton::Primary)
+                    && !egui::DragAndDrop::has_any_payload(ui.ctx())))
+        {
             egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(id));
         }
-        if resp.clicked() && !pb.hovered() {
+        if !mobile {
+            if resp.dragged_by(egui::PointerButton::Primary) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if resp.hovered() && !pb.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        let clean_tap = !mobile
+            || ui.input(|i| {
+                i.pointer
+                    .press_origin()
+                    .zip(i.pointer.interact_pos())
+                    .is_none_or(|(a, b)| a.distance(b) < 8.0)
+            });
+        if resp.clicked() && clean_tap && !pb.hovered() {
             cmds.push(Cmd::Insert(id));
         }
         if resp.secondary_clicked() {
@@ -1096,9 +1159,10 @@ impl Editor {
             if !a.creator.name.is_empty() {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(format!("By @{}", a.creator.name)).size(12.5).color(theme::TEXT_DIM));
-                    if a.creator.verified {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        icon(ui.painter(), r, "rosette-discount-check-filled", LINK);
+                    if a.detailed && !a.creator.verified {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        icon(ui.painter(), r, "alert-triangle", theme::WARN);
+                        resp.on_hover_text("Unverified creator: assets from unverified sources add more risk of violative behavior.");
                     }
                 });
             }
@@ -1258,7 +1322,7 @@ impl Editor {
         if b.clicked() {
             cmds.push(Cmd::Insert(id));
         }
-        ui.allocate_rect(avail, Sense::hover());
+        ui.allocate_rect(avail, Sense::empty());
     }
 
     /// Insert / Install / Installed / Get / Buy, as the account stands.
@@ -1482,11 +1546,16 @@ impl Editor {
                     if i < n {
                         let id = l.ids[i];
                         let a = self.toolbox.asset(id).cloned().unwrap_or(Asset { id, ..Default::default() });
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, row_h - 6.0), Sense::hover());
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell, row_h - 6.0), Sense::empty());
                         if !ui.is_rect_visible(r) {
                             continue;
                         }
-                        let resp = ui.interact(r, ui.id().with(("tbsmall", id)), Sense::click_and_drag());
+                        let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                        let resp = ui.interact(
+                            r,
+                            ui.id().with(("tbsmall", id, i)),
+                            if mobile { Sense::click() } else { Sense::click_and_drag() },
+                        );
                         let tr = Rect::from_min_size(r.min, Vec2::splat(cell));
                         ui.painter().rect_filled(tr, 4.0, if resp.hovered() { TILE_HOVER } else { TILE });
                         if kind == Kind::Model && a.has_scripts {
@@ -1506,10 +1575,28 @@ impl Editor {
                             ui.painter().rect_stroke(r.expand(1.0), 4.0, Stroke::new(1.0, theme::TEXT_DIM), StrokeKind::Outside);
                         }
                         self.toolbox.ui.card_rects.push((id, resp.rect));
-                        if resp.drag_started() {
+                        if !mobile
+                            && (resp.drag_started_by(egui::PointerButton::Primary)
+                                || (resp.dragged_by(egui::PointerButton::Primary)
+                                    && !egui::DragAndDrop::has_any_payload(ui.ctx())))
+                        {
                             egui::DragAndDrop::set_payload(ui.ctx(), ToolboxDrag(id));
                         }
-                        if resp.clicked() {
+                        if !mobile {
+                            if resp.dragged_by(egui::PointerButton::Primary) {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            } else if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                        }
+                        let clean_tap = !mobile
+                            || ui.input(|i| {
+                                i.pointer
+                                    .press_origin()
+                                    .zip(i.pointer.interact_pos())
+                                    .is_none_or(|(a, b)| a.distance(b) < 8.0)
+                            });
+                        if resp.clicked() && clean_tap {
                             cmds.push(Cmd::Insert(id));
                         }
                         let tip = format!("{}\n{} · {}", a.name, kind.noun(), id);
@@ -1724,7 +1811,7 @@ impl Editor {
 
     fn toolbox_drag_ghost(&mut self, ctx: &egui::Context) {
         let Some(p) = egui::DragAndDrop::payload::<ToolboxDrag>(ctx) else { return };
-        let Some(pos) = ctx.pointer_hover_pos() else { return };
+        let Some(pos) = ctx.pointer_interact_pos().or_else(|| ctx.pointer_hover_pos()) else { return };
         let t = self.toolbox.thumbs.get(p.0, thumbs::SIZE);
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tbdragghost")));
         let r = Rect::from_min_size(pos + Vec2::new(8.0, 8.0), Vec2::splat(56.0));
@@ -1934,5 +2021,106 @@ mod tests {
         assert_eq!(super::grid(60.0, 88.0).0, 1);
         let (c, w) = super::grid(600.0, 88.0);
         assert!((c as f32 * w + (c as f32 - 1.0) * 8.0 - 600.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn duplicate_swimlane_cards_stay_clickable_and_draggable() {
+        use super::{Cmd, ToolboxDrag};
+        use crate::app::{Editor, Harness, RustudioApp};
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+
+        let ctx = egui::Context::default();
+        let mut app = RustudioApp::new_in(&ctx, None, None, None, Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        ed.toolbox.signed_in = true;
+        let id = 42_001u64;
+        ed.toolbox.assets.insert(
+            id,
+            super::Asset {
+                id,
+                name: "Test Crate".into(),
+                type_id: 10,
+                ..Default::default()
+            },
+        );
+        let draw = |ed: &mut Editor, events: Vec<Event>| -> (Vec<Cmd>, Vec<Rect>) {
+            let mut cmds = Vec::new();
+            let mut rects = Vec::new();
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ed.toolbox.ui.card_rects.clear();
+                    for lane in ["Discover Something New", "Building Blocks"] {
+                        ui.push_id(("tbswimlane", lane), |ui| {
+                            ui.horizontal(|ui| {
+                                ed.card(ui, id, 88.0, true, &mut cmds);
+                            });
+                        });
+                    }
+                    rects = ed.toolbox.ui.card_rects.iter().map(|(_, r)| *r).collect();
+                });
+            });
+            out.textures_delta.clear();
+            (cmds, rects)
+        };
+
+        // Frame 1: lay out both swimlanes containing the same asset ID.
+        let (_, rects) = draw(ed, vec![]);
+        assert_eq!(rects.len(), 2);
+        let first_center = rects[0].center();
+        assert_ne!(rects[0], rects[1]);
+
+        // Click on the FIRST swimlane's card: must emit Cmd::Insert(id)
+        // (previously broken by egui::Id collision with the second swimlane).
+        let _ = draw(
+            ed,
+            vec![
+                Event::PointerMoved(first_center),
+                Event::PointerButton {
+                    pos: first_center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let (cmds, _) = draw(
+            ed,
+            vec![
+                Event::PointerMoved(first_center),
+                Event::PointerButton {
+                    pos: first_center,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            cmds.iter().any(|c| matches!(c, Cmd::Insert(x) if *x == id)),
+            "clicking first swimlane card must emit Cmd::Insert({id})"
+        );
+
+        // Drag from the first swimlane's card: must set ToolboxDrag(id) payload.
+        let _ = draw(
+            ed,
+            vec![
+                Event::PointerMoved(first_center),
+                Event::PointerButton {
+                    pos: first_center,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let drag_to = first_center + Vec2::new(60.0, 0.0);
+        let _ = draw(ed, vec![Event::PointerMoved(drag_to)]);
+        let payload = egui::DragAndDrop::payload::<ToolboxDrag>(&ctx);
+        assert_eq!(payload.map(|p| p.0), Some(id), "dragging card must set ToolboxDrag({id})");
     }
 }

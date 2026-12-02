@@ -190,6 +190,32 @@ impl Dialogs {
         true
     }
 
+    /// Opens a browser file picker on `wasm32`, reading the selected file's bytes.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(&mut self, purpose: Purpose, dialog: rfd::AsyncFileDialog, kind: Kind) -> bool {
+        if self.busy() || !matches!(kind, Kind::PickFile) {
+            return false;
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let picked = match dialog.pick_file().await {
+                Some(handle) => {
+                    let name = handle.file_name();
+                    let bytes = handle.read().await;
+                    Some((name, bytes))
+                }
+                None => None,
+            };
+            let _ = tx.send(picked);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.pending_bytes = Some((purpose, rx));
+        true
+    }
+
     /// Opens a multi-file picker dialog.
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_multi(&mut self, purpose: Purpose, request: Request) -> bool {
@@ -213,6 +239,47 @@ impl Dialogs {
         }
         self.pending_multi = Some((purpose, rx));
         true
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_multi(&mut self, _purpose: Purpose, _dialog: rfd::AsyncFileDialog) -> bool {
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn start_dropped(&mut self, file: std::sync::Arc<dyn egui::DroppedFile + Send + Sync>) {
+        if self.busy() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let name = file
+                .path()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "place.rbxl".to_string());
+            let picked = match file.bytes_async().await {
+                Ok(bytes) => Some((name, bytes)),
+                Err(_) => None,
+            };
+            let _ = tx.send(picked);
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        });
+        self.pending_bytes = Some((Purpose::OpenPlace, rx));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn poll_bytes(&mut self) -> Option<(Purpose, Option<(String, Vec<u8>)>)> {
+        let (_, rx) = self.pending_bytes.as_ref()?;
+        let got = match rx.try_recv() {
+            Ok(v) => v,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.pending_bytes.take().map(|(purpose, _)| (purpose, got))
     }
 
     /// The finished dialog's purpose and path (None: cancelled).

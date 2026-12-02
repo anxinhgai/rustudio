@@ -1,20 +1,65 @@
 //! Roblox account window (docs/AUTH.md): one sign-in, the session cookie from the
-//! login keyring (imported once from ~/.config/rustudio/roblox-cookie).
-//! Network and keyring work runs on background threads; results come back
-//! over a channel and are polled each frame. The cookie never reaches this
-//! module: it stays inside rustudio_account's Session.
+//! login keyring (imported once from ~/.config/rustudio/roblox-cookie), or
+//! browser storage on web via the same-origin Roblox relay.
+//! Network and storage work runs asynchronously; results come back over a
+//! channel and are polled each frame. The cookie never reaches this module:
+//! it stays inside rustudio_account's Session.
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
 
 use egui::RichText;
 use rustudio_account::{CookieSource, SavedAccount};
 use rustudio_engine::theme;
 
 use crate::app::Editor;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::account::client_snapshot;
 pub use crate::account::SessionState;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "account_destination.rs"]
 mod destination;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use destination::Picker;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+pub(crate) struct Picker;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AuthHostMode {
+    /// Static web build with no `/__rbx/` proxy reachable.
+    StaticUnavailable,
+    /// Publicly hosted web build with `/__rbx/` proxy (e.g. web.rustudio.org):
+    /// `.ROBLOSECURITY` cookie sign-in only (Roblox Quick Sign-in requires same network).
+    HostedCookieOnly,
+    /// Desktop, Android, or locally hosted web (`localhost` / LAN / Tailscale with proxy):
+    /// full sign-in (cookie + Quick Sign-in).
+    Full,
+}
+
+fn auth_host_mode() -> AuthHostMode {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        AuthHostMode::Full
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let code = web_sys::window()
+            .and_then(|w| js_sys::Reflect::get(&w, &"__rswAuthMode".into()).ok())
+            .and_then(|v| v.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&wasm_bindgen::JsValue::NULL).ok())
+            .and_then(|v| v.as_f64())
+            .map(|n| n as i32)
+            .unwrap_or(1);
+        match code {
+            0 => AuthHostMode::StaticUnavailable,
+            2 => AuthHostMode::Full,
+            _ => AuthHostMode::HostedCookieOnly,
+        }
+    }
+}
 
 impl Editor {
     pub fn account_window(&mut self, ctx: &egui::Context) {
@@ -25,31 +70,40 @@ impl Editor {
                 *quick.note.lock().unwrap_or_else(|e| e.into_inner()) = error;
             }
         }
-        if self.game.account.open || self.cloud_upload_mode().is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        let uploading = self.cloud_upload_mode().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let uploading = false;
+
+        if (self.game.account.open || uploading) && auth_host_mode() != AuthHostMode::StaticUnavailable {
             self.game.account.restore();
         }
         if self.game.account.take_changed() {
             self.cloud.forget_lists();
             self.start.forget_lists();
         }
-        if self.game.account.open {
+        if self.game.account.open || self.game.account.active_id().is_some() || self.game.account.signed_in() {
             self.game.account.heads(ctx);
+        }
+        if self.game.account.open {
             self.account_popover(ctx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         self.roblox_destination_window(ctx);
     }
 
     /// The account dropdown under the top-right account button.
     fn account_popover(&mut self, ctx: &egui::Context) {
-        let button = self.ui_rects.get("account").copied();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
-        // A 300-point desktop popup must not stick past a 320/375-point
-        // phone screen. The same content simply gets a narrower column.
-        let w = 300.0_f32.min((screen.width() - 16.0).max(220.0)).min(screen.width());
-        let button = button.filter(|_| screen.width() > 0.0);
+        let w: f32 = 300.0_f32.min((screen.width() - 16.0).max(220.0)).min(screen.width());
+        let button = self.ui_rects.get("account").copied();
         let pos = match button {
-            Some(r) => egui::pos2((r.max.x - w).clamp(screen.min.x + 4.0, (screen.max.x - w - 4.0).max(screen.min.x + 4.0)), r.max.y + 6.0),
-            None => egui::pos2((screen.max.x - w - 4.0).max(screen.min.x + 4.0), screen.min.y + 40.0),
+            Some(r) => egui::pos2(
+                (r.max.x - w).clamp(screen.min.x + 8.0, (screen.max.x - w - 8.0).max(screen.min.x + 8.0)),
+                (r.max.y + 6.0).min((screen.max.y - 180.0).max(screen.min.y + 8.0)),
+            ),
+            None => egui::pos2((screen.max.x - w - 8.0).max(screen.min.x + 8.0), screen.min.y + 44.0),
         };
         let frame = egui::Frame::new()
             .fill(theme::PANEL_DARK)
@@ -70,7 +124,9 @@ impl Editor {
         .show(|ui| {
             ui.set_width(w);
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-            self.account_contents(ui);
+            egui::ScrollArea::vertical()
+                .max_height((screen.height() - pos.y - 16.0).max(160.0))
+                .show(ui, |ui| self.account_contents(ui));
         })
         .expect("account popup is open");
         // Click outside (not on the button, which toggles) or Esc closes it.
@@ -83,11 +139,12 @@ impl Editor {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if outside || esc {
             self.game.account.open = false;
-            // A browser sign-in that is waiting goes on behind the closed
-            // popup (the browser took the screen; a tap back here, or
-            // Android's Back, mustn't throw the code away): its Cancel
-            // button is the way to stop it.
-            if self.game.account.quick.is_none() {
+            // On mobile/web, keep an in-flight Quick Sign-in alive when tapping
+            // outside or switching to the Roblox tab; only Cancel or Esc aborts it.
+            if (!touch && !cfg!(target_arch = "wasm32")) || esc {
+                if let Some(q) = &self.game.account.quick {
+                    q.cancel();
+                }
                 self.game.account.adding = false;
                 self.game.account.cookie_input.clear();
                 self.game.account.add_error = None;
@@ -103,6 +160,9 @@ impl Editor {
             Retry,
             BrowserSignIn,
         }
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
+        let web_or_touch = touch || cfg!(target_arch = "wasm32");
+        let auth_mode = auth_host_mode();
         let mut todo: Option<Do> = None;
         let a = &mut self.game.account;
         let accounts = a.accounts();
@@ -143,7 +203,12 @@ impl Editor {
                         _ => {
                             ui.label(RichText::new("Not signed in").size(15.0).strong().color(theme::TEXT));
                             ui.add_space(2.0);
-                            ui.label(RichText::new("Sign in to open your places").size(12.0).color(theme::TEXT_DIM));
+                            let sub = if auth_mode == AuthHostMode::StaticUnavailable {
+                                "Sign-in is not available here"
+                            } else {
+                                "Sign in to open your places"
+                            };
+                            ui.label(RichText::new(sub).size(12.0).color(theme::TEXT_DIM));
                         }
                     }
                 });
@@ -157,23 +222,53 @@ impl Editor {
         });
         divider(ui);
 
+        if auth_mode == AuthHostMode::StaticUnavailable {
+            pad(ui, 14.0, 12.0, |ui| {
+                ui.label(RichText::new("Sign-in unavailable").size(13.0).strong().color(theme::TEXT));
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Roblox sign-in isn't available on static hosting without a proxy service. \
+                         You can still open local .rbxl/.rbxlx files here, or use web.rustudio.org / self-host locally to sign in.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_DIM),
+                );
+            });
+            return;
+        }
+
         if a.adding || (!signed && !checking && accounts.is_empty()) {
             // Add account: one field, one button.
             pad(ui, 14.0, 12.0, |ui| {
                 ui.label(RichText::new("Add account").size(13.0).strong().color(theme::TEXT));
                 ui.add_space(8.0);
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut a.cookie_input)
-                        .password(true)
-                        .hint_text("Paste .ROBLOSECURITY cookie")
-                        .margin(egui::vec2(8.0, 6.0))
-                        .desired_width(f32::INFINITY),
-                );
-                // (not back from a loss: a soft keyboard the user hid
-                // releases the focus — android/keyboard.rs)
-                // (nor during a browser sign-in: the code is what matters,
-                // and the soft keyboard would cover it)
-                if a.adding && a.quick.is_none() && a.cookie_input.is_empty() && !field.has_focus() && !field.lost_focus() && a.add_error.is_none() {
+                let field = ui.horizontal(|ui| {
+                    let paste_w = if touch { 52.0 } else { 0.0 };
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut a.cookie_input)
+                            .password(true)
+                            .hint_text("Paste .ROBLOSECURITY cookie")
+                            .margin(egui::vec2(8.0, 6.0))
+                            .desired_width((ui.available_width() - paste_w - if paste_w > 0.0 { 6.0 } else { 0.0 }).max(120.0)),
+                    );
+                    if touch {
+                        if ui.add_sized([48.0, 26.0], egui::Button::new("Paste")).clicked() {
+                            if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                if !clip.trim().is_empty() {
+                                    a.cookie_input = clip.trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                    te
+                }).inner;
+                if !touch
+                    && a.adding
+                    && a.cookie_input.is_empty()
+                    && !field.has_focus()
+                    && a.add_error.is_none()
+                {
                     field.request_focus();
                 }
                 ui.add_space(6.0);
@@ -201,8 +296,43 @@ impl Editor {
                                         ui.label(RichText::new("Enter this code on Roblox").size(12.0).color(theme::TEXT_DIM));
                                         ui.add_space(4.0);
                                         ui.label(RichText::new(c).size(26.0).monospace().strong().color(theme::TEXT));
-                                        ui.add_space(4.0);
-                                        if ui.link(RichText::new("Open the page again").size(11.5)).clicked() {
+                                        ui.add_space(6.0);
+                                        if web_or_touch {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("Copy code").size(12.0).color(theme::TEXT))
+                                                            .fill(theme::PANEL_ALT)
+                                                            .min_size(egui::vec2(96.0, 28.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    crate::android_bridge::clipboard_set(c);
+                                                    ui.ctx().copy_text(c.clone());
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("Open Roblox ↗").size(12.0).color(egui::Color32::WHITE))
+                                                            .fill(theme::ACCENT)
+                                                            .min_size(egui::vec2(118.0, 28.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    crate::android_bridge::clipboard_set(c);
+                                                    ui.ctx().copy_text(c.clone());
+                                                    if cfg!(target_os = "android") || cfg!(target_arch = "wasm32") {
+                                                        crate::android_bridge::open_url(
+                                                            rustudio_account::quick_login::CONFIRM_URL,
+                                                        );
+                                                    } else if let Err(error) = crate::browser::try_open_url(
+                                                        ui.ctx(), rustudio_account::quick_login::CONFIRM_URL,
+                                                    ) {
+                                                        *q.note.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                            format!("Couldn't open the page: {error}. The code is kept; try again.");
+                                                    }
+                                                }
+                                            });
+                                        } else if ui.link(RichText::new("Open the page again").size(11.5)).clicked() {
                                             q.opened = false;
                                         }
                                     }
@@ -214,17 +344,20 @@ impl Editor {
                                 ui.label(RichText::new(note).size(11.5).color(theme::TEXT_DIM));
                             });
                         });
-                    if code.is_some() && !q.opened {
-                        q.opened = true;
-                        if let Err(error) = crate::browser::try_open_url(ui.ctx(), rustudio_account::quick_login::CONFIRM_URL) {
-                            *q.note.lock().unwrap_or_else(|e| e.into_inner()) = format!("Couldn't open Safari: {error}. The code is kept; tap “Open the page again”.");
-                            // Keep `opened` set: clearing it here would retry
-                            // automatically on every frame. Only the explicit
-                            // “Open the page again” link asks for another try.
+                    if let Some(c) = &code {
+                        if !q.opened {
+                            q.opened = true;
+                            if web_or_touch {
+                                // Copy code automatically and let the user tap "Open Roblox"
+                                // (mobile/browser popup blockers block async window.open).
+                                crate::android_bridge::clipboard_set(c);
+                            } else {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(rustudio_account::quick_login::CONFIRM_URL));
+                            }
                         }
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
-                } else {
+                } else if auth_mode == AuthHostMode::Full {
                     let browser = ui.add_enabled(
                         !a.busy(),
                         egui::Button::new(RichText::new("Sign in with your browser").color(theme::TEXT))
@@ -376,7 +509,6 @@ impl Editor {
             None => {}
         }
     }
-
 }
 
 fn disp(a: &SavedAccount) -> &str {

@@ -41,12 +41,21 @@ pub struct Cfg {
     pub format_on_type: bool,
     /// Auto Clean Empty Line: Enter on a whitespace-only line empties it.
     pub clean_empty: bool,
+    /// Auto-insert `end` / `until ` on Enter after an unmatched block opener.
+    pub auto_close_blocks: bool,
 }
 
 impl Default for Cfg {
     /// Studio's defaults (studio_settings_schema.rs).
     fn default() -> Self {
-        Cfg { rule: Rule::Absolute, spaces: false, width: 4, format_on_type: true, clean_empty: true }
+        Cfg {
+            rule: Rule::Absolute,
+            spaces: false,
+            width: 4,
+            format_on_type: true,
+            clean_empty: true,
+            auto_close_blocks: false,
+        }
     }
 }
 
@@ -54,16 +63,18 @@ impl Cfg {
     pub fn from_settings() -> Self {
         use crate::studio_settings::{flag, get, num, Val};
         let d = Cfg::default();
+        let rule = match get("Studio", "Auto Indent Rule") {
+            Some(Val::Enum(0)) => Rule::Off,
+            Some(Val::Enum(2)) => Rule::Relative,
+            _ => Rule::Absolute,
+        };
         Cfg {
-            rule: match get("Studio", "Auto Indent Rule") {
-                Some(Val::Enum(0)) => Rule::Off,
-                Some(Val::Enum(2)) => Rule::Relative,
-                _ => Rule::Absolute,
-            },
+            rule,
             spaces: flag("Studio", "Indent Using Spaces", d.spaces),
             width: num("Studio", "Tab Width", d.width as f64).clamp(1.0, 16.0) as usize,
             format_on_type: flag("Studio", "Format On Type", d.format_on_type),
             clean_empty: flag("Studio", "Auto Clean Empty Line", d.clean_empty),
+            auto_close_blocks: rule != Rule::Off,
         }
     }
 
@@ -314,6 +325,13 @@ pub fn enter(text: &mut String, a: usize, b: usize, cfg: &Cfg) -> usize {
         let outer = indent_for_line(&probe2, ls2, cfg).unwrap_or_default();
         insert.push_str(nl);
         insert.push_str(&outer);
+    } else if cfg.auto_close_blocks && rest.trim().is_empty() {
+        if let Some(closer) = super::edit_ops::auto_close_block_keyword(text, at) {
+            let outer = leading_ws(text, ls).to_string();
+            insert.push_str(nl);
+            insert.push_str(&outer);
+            insert.push_str(closer);
+        }
     }
     text.insert_str(at, &insert);
     let mut cursor = at + cursor_in_insert;
@@ -376,17 +394,26 @@ fn char_of(text: &str, byte: usize) -> usize {
 
 /// Whether an event could edit the text or move the cursor.
 fn edits(ev: &Event) -> bool {
-    matches!(
-        ev,
+    match ev {
         Event::Key { pressed: true, .. }
-            | Event::Text(_)
-            | Event::Paste(_)
-            | Event::Cut
-            | Event::Copy
-            | Event::Ime(_)
-            | Event::PointerButton { .. }
-            | Event::Touch { .. }
-    )
+        | Event::Text(_)
+        | Event::Paste(_)
+        | Event::Cut
+        | Event::Copy
+        | Event::Touch { .. } => true,
+        // Mouse release does not move the cursor or mutate text; letting it
+        // trip `done` causes an Enter pressed in the same frame as click-up
+        // to fall through to egui without auto-indent.
+        Event::PointerButton { pressed: true, .. } => true,
+        // Linux/Wayland IME sends lifecycle and empty Preedit/Commit events
+        // that do not edit text; only non-empty composition/commit or
+        // surrounding-text deletion mutates the buffer.
+        Event::Ime(egui::ImeEvent::Preedit { text, .. }) => !text.is_empty(),
+        Event::Ime(egui::ImeEvent::Commit(s)) => !s.is_empty(),
+        Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => true,
+        Event::Ime(_) => false,
+        _ => false,
+    }
 }
 
 /// Runs this frame's typing, Enter and (Indent Using Spaces) Tab presses
@@ -395,8 +422,23 @@ fn edits(ev: &Event) -> bool {
 /// click...), which keeps the rest of the frame's events. Each Enter
 /// becomes one edit: the break and its indentation together. Returns
 /// whether `text` changed.
+#[cfg(test)]
 pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &Cfg) -> bool {
-    if cfg.rule == Rule::Off && !cfg.spaces {
+    handle_keys_with_pairs(ctx, id, text, cfg, &super::pairs::Cfg::disabled())
+}
+
+/// Like [`handle_keys`], also integrating auto-closing brackets/quotes,
+/// selection wrapping, overtype skipping, and pair-aware backspace from
+/// [`super::pairs`] in strict event order, recording undo points for
+/// structural edits so `Ctrl+Z` restores cleanly.
+pub fn handle_keys_with_pairs(
+    ctx: &egui::Context,
+    id: egui::Id,
+    text: &mut String,
+    cfg: &Cfg,
+    pairs_cfg: &super::pairs::Cfg,
+) -> bool {
+    if cfg.rule == Rule::Off && !cfg.spaces && !pairs_cfg.any_enabled() {
         return false;
     }
     let Some(mut state) = egui::TextEdit::load_state(ctx, id) else { return false };
@@ -404,6 +446,19 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
     let mut primary = byte_of(text, range.primary.index.0);
     let mut secondary = byte_of(text, range.secondary.index.0);
     let mut changed = false;
+    let mut cursor_dirty = false;
+
+    let push_undo = |state: &mut egui::text_edit::TextEditState, snap: &str, sec: usize, pri: usize| {
+        let r = if pri == sec {
+            CCursorRange::one(CCursor::new(char_of(snap, pri)))
+        } else {
+            CCursorRange::two(CCursor::new(char_of(snap, sec)), CCursor::new(char_of(snap, pri)))
+        };
+        let mut undoer = state.undoer();
+        undoer.add_undo(&(r, snap.to_owned()));
+        state.set_undoer(undoer);
+    };
+
     ctx.input_mut(|i| {
         let mut keep = Vec::with_capacity(i.events.len());
         let mut done = false;
@@ -416,14 +471,118 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                 Event::Key { key: Key::Enter, modifiers: m, .. }
                     if cfg.rule != Rule::Off && !m.ctrl && !m.command && !m.alt && !m.mac_cmd =>
                 {
+                    push_undo(&mut state, text, secondary, primary);
                     primary = enter(text, secondary, primary, cfg);
+                    secondary = primary;
+                    changed = true;
+                    cursor_dirty = true;
+                }
+                Event::Key { key: Key::Backspace, modifiers: m, .. }
+                    if !m.ctrl && !m.command && !m.alt && !m.mac_cmd =>
+                {
+                    let snap = text.clone();
+                    let (snap_sec, snap_pri) = (secondary, primary);
+                    if pairs_cfg.auto_delete {
+                        if let Some(res) = super::pairs::on_backspace(text, secondary, primary, pairs_cfg) {
+                            if res.modified {
+                                push_undo(&mut state, &snap, snap_sec, snap_pri);
+                                changed = true;
+                            }
+                            primary = res.primary;
+                            secondary = res.secondary;
+                            cursor_dirty = true;
+                            continue;
+                        }
+                    }
+                    // Handle plain Backspace inline so Backspace + Enter in the
+                    // same frame never drops Enter's auto-indentation.
+                    if secondary != primary {
+                        let (a, b) = (secondary.min(primary), secondary.max(primary));
+                        push_undo(&mut state, &snap, snap_sec, snap_pri);
+                        text.replace_range(a..b, "");
+                        primary = a;
+                        secondary = a;
+                        changed = true;
+                        cursor_dirty = true;
+                    } else if primary > 0 {
+                        let prev = text[..primary]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(idx, _)| idx);
+                        push_undo(&mut state, &snap, snap_sec, snap_pri);
+                        text.replace_range(prev..primary, "");
+                        primary = prev;
+                        secondary = prev;
+                        changed = true;
+                        cursor_dirty = true;
+                    }
+                }
+                Event::Key { key: Key::ArrowLeft, modifiers: m, .. } if m.is_none() => {
+                    primary = if secondary != primary {
+                        secondary.min(primary)
+                    } else if primary > 0 {
+                        text[..primary].char_indices().next_back().map_or(0, |(idx, _)| idx)
+                    } else {
+                        0
+                    };
+                    secondary = primary;
+                    cursor_dirty = true;
+                }
+                Event::Key { key: Key::ArrowRight, modifiers: m, .. } if m.is_none() => {
+                    primary = if secondary != primary {
+                        secondary.max(primary)
+                    } else if primary < text.len() {
+                        primary + text[primary..].chars().next().map_or(0, char::len_utf8)
+                    } else {
+                        text.len()
+                    };
+                    secondary = primary;
+                    cursor_dirty = true;
+                }
+                Event::Key { key: Key::Home, modifiers: m, .. } if m.is_none() => {
+                    primary = line_start(text, primary);
+                    secondary = primary;
+                    cursor_dirty = true;
+                }
+                Event::Key { key: Key::End, modifiers: m, .. } if m.is_none() => {
+                    let le = line_end(text, primary);
+                    primary = if le > line_start(text, primary) && text.as_bytes()[le - 1] == b'\r' {
+                        le - 1
+                    } else {
+                        le
+                    };
+                    secondary = primary;
+                    cursor_dirty = true;
                 }
                 // egui ignores these too (Enter is the key event).
                 Event::Text(t) if t == "\n" || t == "\r" => keep.push(ev),
-                Event::Text(t) if !t.is_empty() && cfg.rule != Rule::Off => {
-                    let (a, b) = (secondary.min(primary), secondary.max(primary));
-                    text.replace_range(a..b, t);
-                    primary = after_typing(text, a + t.len(), t, cfg);
+                Event::Text(t) if !t.is_empty() => {
+                    if pairs_cfg.any_enabled() {
+                        let snap = text.clone();
+                        let (snap_sec, snap_pri) = (secondary, primary);
+                        if let Some(res) = super::pairs::on_text(text, secondary, primary, t, pairs_cfg) {
+                            if res.modified {
+                                push_undo(&mut state, &snap, snap_sec, snap_pri);
+                                changed = true;
+                            }
+                            primary = res.primary;
+                            secondary = res.secondary;
+                            cursor_dirty = true;
+                            continue;
+                        }
+                    }
+                    if cfg.rule != Rule::Off {
+                        let (a, b) = (secondary.min(primary), secondary.max(primary));
+                        text.replace_range(a..b, t);
+                        primary = after_typing(text, a + t.len(), t, cfg);
+                        secondary = primary;
+                        changed = true;
+                        cursor_dirty = true;
+                    } else {
+                        done = true;
+                        keep.push(ev);
+                        continue;
+                    }
                 }
                 Event::Key { key: Key::Tab, modifiers: m, .. } if cfg.spaces && m.is_none() && primary == secondary => {
                     let ls = line_start(text, primary);
@@ -431,6 +590,9 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                     let pad = " ".repeat(cfg.width - col % cfg.width);
                     text.insert_str(primary, &pad);
                     primary += pad.len();
+                    secondary = primary;
+                    changed = true;
+                    cursor_dirty = true;
                 }
                 _ => {
                     done = true;
@@ -438,14 +600,19 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
                     continue;
                 }
             }
-            secondary = primary;
-            changed = true;
         }
         i.events = keep;
     });
-    if changed {
-        let c = CCursor::new(char_of(text, primary));
-        state.cursor.set_char_range(Some(CCursorRange::one(c)));
+    if cursor_dirty {
+        let new_range = if primary == secondary {
+            CCursorRange::one(CCursor::new(char_of(text, primary)))
+        } else {
+            CCursorRange::two(
+                CCursor::new(char_of(text, secondary)),
+                CCursor::new(char_of(text, primary)),
+            )
+        };
+        state.cursor.set_char_range(Some(new_range));
         state.store(ctx, id);
     }
     changed
@@ -455,7 +622,7 @@ pub fn handle_keys(ctx: &egui::Context, id: egui::Id, text: &mut String, cfg: &C
 mod tests {
     use super::*;
 
-    const ABS: Cfg = Cfg { rule: Rule::Absolute, spaces: false, width: 4, format_on_type: true, clean_empty: true };
+    const ABS: Cfg = Cfg { rule: Rule::Absolute, spaces: false, width: 4, format_on_type: true, clean_empty: true, auto_close_blocks: false };
     const REL: Cfg = Cfg { rule: Rule::Relative, ..ABS };
     const OFF: Cfg = Cfg { rule: Rule::Off, ..ABS };
     const SPACES: Cfg = Cfg { spaces: true, ..ABS };
@@ -638,8 +805,39 @@ mod tests {
             run(&ABS, "if a then|", vec![enter.clone(), enter.clone(), Event::Text("e".into()), Event::Text("n".into()), Event::Text("d".into())]),
             "if a then\n\nend|"
         );
-        // A Backspace hands the rest to egui (no reordering).
+        // Backspace + Enter in one frame stays ordered and keeps auto-indent.
         assert_eq!(run(&ABS, "if a then|", vec![key(Key::Backspace, egui::Modifiers::NONE), enter.clone()]), "if a the\n|");
+        assert_eq!(
+            run(&ABS, src, vec![key(Key::Backspace, egui::Modifiers::NONE), enter.clone()]),
+            "local function f()\n\tlocal a = \n\t|\nend"
+        );
+        // End + Enter, mouse-up + Enter, and Linux IME lifecycle events + Enter
+        // all keep auto-indent instead of falling through to egui's raw newline.
+        assert_eq!(
+            run(&ABS, "local function f()\n\t|local a = 1\nend", vec![key(Key::End, egui::Modifiers::NONE), enter.clone()]),
+            "local function f()\n\tlocal a = 1\n\t|\nend"
+        );
+        assert_eq!(
+            run(
+                &ABS,
+                src,
+                vec![
+                    Event::PointerButton {
+                        pos: egui::Pos2::ZERO,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    Event::Ime(egui::ImeEvent::Preedit {
+                        text: String::new(),
+                        active_range_chars: None,
+                    }),
+                    Event::Ime(egui::ImeEvent::Commit(String::new())),
+                    enter.clone(),
+                ]
+            ),
+            "local function f()\n\tlocal a = 1\n\t|\nend"
+        );
         // Off: egui's own plain line break.
         assert_eq!(run(&OFF, src, vec![enter.clone()]), "local function f()\n\tlocal a = 1\n|\nend");
         // Indent Using Spaces: Tab to the next stop.

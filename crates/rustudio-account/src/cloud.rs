@@ -26,6 +26,8 @@ pub struct Endpoints {
     pub develop: String,
     pub games: String,
     pub groups: String,
+    pub users: String,
+    pub friends: String,
     pub thumbnails: String,
     pub assetdelivery: String,
     pub voice: String,
@@ -41,6 +43,8 @@ impl Default for Endpoints {
             develop: "https://develop.roblox.com".into(),
             games: "https://games.roblox.com".into(),
             groups: "https://groups.roblox.com".into(),
+            users: "https://users.roblox.com".into(),
+            friends: "https://friends.roblox.com".into(),
             thumbnails: "https://thumbnails.roblox.com".into(),
             assetdelivery: "https://assetdelivery.roblox.com".into(),
             voice: "https://voice.roblox.com".into(),
@@ -60,6 +64,8 @@ impl Endpoints {
             develop: h("develop"),
             games: h("games"),
             groups: h("groups"),
+            users: h("users"),
+            friends: h("friends"),
             thumbnails: h("thumbnails"),
             assetdelivery: h("assetdelivery"),
             voice: h("voice"),
@@ -2581,7 +2587,7 @@ mod live {
             "expected Decal upload to resolve underlying image_asset_id"
         );
 
-        let model_v1 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RusTudioTestPartV1</string></Properties></Item></roblox>"#;
+        let model_v1 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV1</string></Properties></Item></roblox>"#;
         let model = a
             .upload_asset_ex(&AssetUploadRequest {
                 asset_type: "Model",
@@ -2599,7 +2605,7 @@ mod live {
         println!("Model v1 uploaded: {model:?}");
         assert!(model.asset_id > 0);
 
-        let model_v2 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RusTudioTestPartV2</string></Properties></Item></roblox>"#;
+        let model_v2 = br#"<roblox version="4"><Item class="Part"><Properties><string name="Name">RustudioTestPartV2</string></Properties></Item></roblox>"#;
         let updated = a
             .upload_asset_ex(&AssetUploadRequest {
                 asset_type: "Model",

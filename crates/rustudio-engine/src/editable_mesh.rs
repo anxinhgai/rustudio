@@ -493,6 +493,11 @@ impl Mesh {
         out
     }
 
+    /// Whether this EditableMesh has at least one triangle face.
+    pub fn has_triangles(&self) -> bool {
+        self.faces.iter().any(|(_, f)| f.v.len() >= 3)
+    }
+
     /// The mesh as binary mesh bytes (one vertex per face corner) and its
     /// bounds: 2.00, or with bones a skinned 4.00 (bones in mesh space from
     /// their CFrames, each corner's four largest weights, subsets of at

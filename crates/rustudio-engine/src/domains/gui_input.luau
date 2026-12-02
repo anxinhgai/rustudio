@@ -42,10 +42,9 @@ end
 local function argerr(n, fn, want, got)
     error(string.format("invalid argument #%d to '%s' (%s expected, got %s)", n, fn, want, typeof(got)), 0)
 end
-local function local_player()
-    local ok, p = pcall(function() return svc("Players").LocalPlayer end)
-    return ok and p or nil
-end
+-- Players.LocalPlayer (gui_input.rs local_player: read natively, as it is
+-- asked every frame; svc + pcall cost ~1-1.8 ms a step in a large place).
+local local_player = G.local_player
 local KEY_NONE
 for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then KEY_NONE = k break end
@@ -78,6 +77,7 @@ end
 local tracked = { StyleLink = {}, InputContext = {}, ProximityPrompt = {}, HapticEffect = {}, Adorn = {} }
 local tracking = false
 local styles_dirty = true
+local sheets_dirty = true
 local style_recheck_frames = 0
 __rs_styles_dirty = function()
     styles_dirty = true
@@ -564,8 +564,8 @@ set["GuiService.SelectedObject"] = function(gs, _, v)
 end
 
 ------------------------------------------------------------ UserInputService
--- (OnScreenKeyboardVisible / Position / Size: runtime_ext.rs device_prop,
--- from the viewport's soft keyboard on Android)
+get["UserInputService.OnScreenKeyboardPosition"] = function() return Vector2.zero end
+get["UserInputService.OnScreenKeyboardSize"] = function() return Vector2.zero end
 get["UserInputService.UserHeadCFrame"] = function() return CFrame.new() end
 methods["UserInputService.GetUserCFrame"] = function(_, t)
     if typeof(t) ~= "EnumItem" then error("Unable to cast " .. typeof(t) .. " to token", 0) end
@@ -826,10 +826,17 @@ end
 for _, c in { "TextLabel", "TextButton", "TextBox" } do
     get[c .. ".ContentText"] = content
     get[c .. ".OpenTypeFeaturesError"] = function() return "" end
-    -- Fits when its full text layout fit inside its padded box last frame.
+    -- Fits when its full text layout fit inside its padded box last frame;
+    -- before its first layout, when its TextBounds measured now fit its box.
+    -- (SettingsHub's version footer reads TextFits right after making each
+    -- label and turns TextScaled on when it is false: the footer drew huge,
+    -- over itself.)
     get[c .. ".TextFits"] = function(o)
         local x, _, _, _, _, _, tw, _, _, _, fits = G.layout(o)
-        if x == nil or tw < 0 then return false end
+        if x == nil or tw < 0 then
+            local b, s = o.TextBounds, o.AbsoluteSize
+            return b.X <= s.X + 0.5 and b.Y <= s.Y + 0.5
+        end
         return fits == true
     end
 end
@@ -927,13 +934,6 @@ local function lose(box, enter, input)
     if old_c ~= -1 then changed(box, "CursorPosition") end
     if old_s ~= -1 then changed(box, "SelectionStart") end
     check_gui_state(box)
-    -- A touch screen's Enter is the on-screen keyboard's return key
-    -- (Android: src/android/keyboard.rs): Roblox's client fires this
-    -- before FocusLost(enterPressed = true) there.
-    if enter == true then
-        local uis = svc("UserInputService")
-        if uis.TouchEnabled and not uis.KeyboardEnabled then fire(box, "ReturnPressedFromOnScreenKeyboard") end
-    end
     fire(box, "FocusLost", enter == true, input)
     if not in_widget(box) then fire(svc("UserInputService"), "TextBoxFocusReleased", box) end
 end
@@ -1317,16 +1317,14 @@ local function drag_step(kind, x, y)
 end
 local function step_drags()
     for _, e in G.drags() do
-        if e.kind == 0 then drag = { obj = e.obj, finger = e.finger } end
+        if e.kind == 0 then drag = { obj = e.obj } end
         if drag and drag.obj == e.obj then
             local ok, err = pcall(drag_step, e.kind, e.x, e.y)
             if not ok then log("error", tostring(err)) end
             if e.kind == 2 then drag = nil end
         end
     end
-    -- A mouse drag ends when the button is no longer held (a release
-    -- the view never saw); a finger's drag ends with its lift (above).
-    if drag and not drag.finger and not G.buttons() then
+    if drag and not G.buttons() then
         local _, _, mx, my = G.view()
         pcall(drag_step, 2, mx, my - 58)
         drag = nil
@@ -1560,7 +1558,6 @@ local rule_trans = {}
 local sheet_derives = {}
 local query_conds = {}
 local pseudo_kids = {} -- parent_inst → { [ClassName] = child_inst }
-local pseudo_prefixes = {} -- alt → prefix step array (never mutate alt!)
 local function props_of(r)
     local t = rule_props[r]
     if not t then t = {} rule_props[r] = t end
@@ -1631,6 +1628,7 @@ methods["StyleBase.InsertStyleRule"] = function(base, rule, priority)
     if priority ~= nil then rule.Priority = tonumber(priority) or 0 end
     rule.Parent = base
     styles_dirty = true
+    sheets_dirty = true
     fire(base, "StyleRulesChanged")
 end
 methods["StyleBase.SetStyleRules"] = function(base, rules)
@@ -1643,6 +1641,7 @@ methods["StyleBase.SetStyleRules"] = function(base, rules)
     for _, r in existing do r.Parent = nil end
     for _, r in rules do r.Parent = base end
     styles_dirty = true
+    sheets_dirty = true
     fire(base, "StyleRulesChanged")
 end
 methods["StyleSheet.GetDerives"] = function(s) return copy(sheet_derives[s] or {}) end
@@ -1655,6 +1654,7 @@ methods["StyleSheet.SetDerives"] = function(s, list)
     end
     sheet_derives[s] = copy(list)
     styles_dirty = true
+    sheets_dirty = true
 end
 local function conds_of(q)
     local t = query_conds[q]
@@ -1666,6 +1666,7 @@ methods["StyleQuery.GetConditions"] = function(q) return copy(conds_of(q)) end
 methods["StyleQuery.SetCondition"] = function(q, name, v)
     conds_of(q)[tostring(name)] = v
     styles_dirty = true
+    sheets_dirty = true
 end
 methods["StyleQuery.SetConditions"] = function(q, t)
     if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
@@ -1673,6 +1674,7 @@ methods["StyleQuery.SetConditions"] = function(q, t)
     for k, v in t do o[tostring(k)] = v end
     query_conds[q] = o
     styles_dirty = true
+    sheets_dirty = true
 end
 -- Active when it is in a styled tree and its size conditions hold for the
 -- screen (MinSize / MaxSize / AspectRatioRange).
@@ -1738,93 +1740,7 @@ local function parse_selector(s)
     selector_cache[s] = alts
     return alts
 end
--- Per-restyle caches of native reads (ClassName, Name, tags, Parent) for the
--- styleable nodes, so matching a sheet against a big CoreGui tree does table
--- lookups instead of tens of thousands of IsA / HasTag / Parent calls.
--- `sx` is nil outside step_styles.
 local NO_TOKEN = {}
-local sx = nil -- { cls = {}, name = {}, tags = {}, par = {}, inroot = {} }
-local isa_cache = {} -- ClassName → { class → bool } (IsA depends only on the class)
-local function isa_fast(o, cls)
-    local cn = sx and sx.cls[o]
-    if not cn then return o:IsA(cls) end
-    local m = isa_cache[cn]
-    if not m then m = {} isa_cache[cn] = m end
-    local v = m[cls]
-    if v == nil then v = o:IsA(cls) m[cls] = v end
-    return v
-end
-local function parent_fast(o)
-    if not sx then return o.Parent end
-    local p = sx.par[o]
-    if p == nil then p = o.Parent or false sx.par[o] = p end
-    return p or nil
-end
-local function compound_matches(c, o)
-    if c.class and not isa_fast(o, c.class) then return false end
-    local ts = sx and sx.tags[o]
-    if c.name then
-        local nm = if ts then sx.name[o] else o.Name
-        if nm ~= c.name then return false end
-    end
-    if ts then
-        for _, t in c.tags do
-            if not ts[t] then return false end
-        end
-    else
-        for _, t in c.tags do
-            if not o:HasTag(t) then return false end
-        end
-    end
-    if #c.states > 0 then
-        if not isa_fast(o, "GuiObject") then return false end
-        local st = get["GuiObject.GuiState"](o).Name:lower()
-        for _, s in c.states do
-            if s == "focus" then
-                if focused ~= o and selected ~= o and gs_state.selected_core ~= o then return false end
-            elseif s ~= st then
-                return false
-            end
-        end
-    end
-    return true
-end
--- Does `steps` (right-most last) match o, with every step inside `root`?
--- `scope`: the instances a nested rule's parent matched (nil: the root).
-local function steps_match(steps, o, root, scopes)
-    local root_parent = parent_fast(root)
-    local inroot = sx and sx.inroot
-    local function within(p)
-        if p == root or (inroot and inroot[p]) then return true end
-        return p:IsDescendantOf(root)
-    end
-    local function from(i, node)
-        local c = steps[i]
-        if not compound_matches(c, node) then return false end
-        if i == 1 then
-            if scopes then
-                if c.rel == "self" then return scopes[node] == true end
-                local p = parent_fast(node)
-                if c.rel == "child" then return p ~= nil and scopes[p] == true end
-                while p and p ~= root_parent do
-                    if scopes[p] then return true end
-                    p = parent_fast(p)
-                end
-                return false
-            end
-            if c.rel == "child" then return parent_fast(node) == root end
-            return within(node)
-        end
-        local p = parent_fast(node)
-        if c.rel == "child" then return p ~= nil and from(i - 1, p) end
-        while p and within(p) do
-            if from(i - 1, p) then return true end
-            p = parent_fast(p)
-        end
-        return false
-    end
-    return from(#steps, o)
-end
 local styled = {} -- inst → { prop → original value }
 local style_targets = {} -- inst → { prop → value } last applied
 local style_overridden = setmetatable({}, { __mode = "k" }) -- inst → { prop → last script override }
@@ -1873,35 +1789,70 @@ local function hidden_plugin_gui(inst)
     end
     return false
 end
+local sheet_cache = {} -- persistent StyleSheet → { rules, sheets, anchored, order, rule_idx, tok }; cleared only on sheet mutations
+-- StyleLink → its root's last matches and what they were matched against
+-- (root, sheet rules, focus, hover), reused while none of it changed.
+local match_cache = setmetatable({}, { __mode = "k" })
+local function get_prop(o, k) return o[k] end
+local function set_prop(o, k, v) o[k] = v end
+local function eq_val(a, b) return a == b end
+local function get_parent(o) return o.Parent end
+local function destroy_inst(o) o:Destroy() end
+local function play_style_tween(inst, info, k, val)
+    svc("TweenService"):Create(inst, info, { [k] = val }):Play()
+end
+local function is_default_prop(inst, k, cur)
+    local cn = inst.ClassName
+    local cd = step_styles_defaults[cn]
+    if cd == nil then
+        local ok_n, dummy = pcall(Instance.new, cn)
+        cd = ok_n and { _inst = dummy } or false
+        step_styles_defaults[cn] = cd
+    end
+    if not cd then return false end
+    local dv = cd[k]
+    if dv == nil then
+        local ok_d, v = pcall(get_prop, cd._inst, k)
+        dv = ok_d and { v } or false
+        cd[k] = dv
+    end
+    if not dv then return false end
+    local ok_eq, eq = pcall(eq_val, cur, dv[1])
+    return ok_eq and eq
+end
 local function style_watch_roots(links)
-    local roots = {}
+    local tree_roots, sheet_roots = {}, {}
     for link in links do
-        table.insert(roots, link)
+        table.insert(tree_roots, link)
         if link.Parent and not hidden_plugin_gui(link) then
-            table.insert(roots, link.Parent)
+            table.insert(tree_roots, link.Parent)
         end
     end
-    for sheet in watched_sheets do table.insert(roots, sheet) end
-    return roots
+    for sheet in watched_sheets do table.insert(sheet_roots, sheet) end
+    return tree_roots, sheet_roots
 end
 local function step_styles(style_rev, w, h, hover_sig)
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil then
-        if next(watched_sheets) then
+        if next(watched_sheets) or next(match_cache) then
             table.clear(watched_sheets)
-            G.style_watch_reset({})
+            table.clear(sheet_cache)
+            table.clear(match_cache)
+            G.style_watch_reset({}, {})
         end
         styles_dirty = false
+        sheets_dirty = false
         return
     end
     if style_recheck_frames > 0 then
+        G.profile_step(7, function()
         style_recheck_frames -= 1
         for inst, props in style_targets do
-            if not pcall(function() return inst.Parent end) then continue end
+            if not pcall(get_parent, inst) then continue end
             for k, last_val in props do
-                local ok_c, cur = pcall(function() return inst[k] end)
+                local ok_c, cur = pcall(get_prop, inst, k)
                 if ok_c then
-                    local ok_eq, same = pcall(function() return cur == last_val end)
+                    local ok_eq, same = pcall(eq_val, cur, last_val)
                     if not (ok_eq and same) then
                         styles_dirty = true
                         break
@@ -1912,11 +1863,11 @@ local function step_styles(style_rev, w, h, hover_sig)
         end
         if not styles_dirty then
             for inst, props in style_overridden do
-                if not pcall(function() return inst.Parent end) then continue end
+                if not pcall(get_parent, inst) then continue end
                 for k, ov_val in props do
-                    local ok_c, cur = pcall(function() return inst[k] end)
+                    local ok_c, cur = pcall(get_prop, inst, k)
                     if ok_c then
-                        local ok_eq, same = pcall(function() return cur == ov_val end)
+                        local ok_eq, same = pcall(eq_val, cur, ov_val)
                         if not (ok_eq and same) then
                             styles_dirty = true
                             break
@@ -1926,22 +1877,43 @@ local function step_styles(style_rev, w, h, hover_sig)
                 if styles_dirty then break end
             end
         end
+        end)
     end
     local need = styles_dirty
         or w ~= last_style_w
         or h ~= last_style_h
         or (styles_need_hover and hover_sig ~= last_hover_sig)
+    -- Roots whose matches may have changed since the last restyle (`true`:
+    -- all of them); the others reuse theirs (`match_cache`).
+    local dirty_roots, dirty_all = {}, false
+    local function note_dirty(dr)
+        if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
+    end
     if not need then
         if style_rev == last_style_rev then return end
-        if not G.style_watch_changed() then
+        local changed, sc, dr = G.style_watch_changed()
+        if sc then sheets_dirty = true end
+        if not changed then
             last_style_rev = style_rev
             return
         end
+        note_dirty(dr)
+    elseif style_rev ~= last_style_rev then
+        local _, sc, dr = G.style_watch_changed()
+        if sc then sheets_dirty = true end
+        note_dirty(dr)
     end
+    if sheets_dirty then
+        table.clear(sheet_cache)
+        table.clear(match_cache)
+        sheets_dirty = false
+    end
+    if w ~= last_style_w or h ~= last_style_h then dirty_all = true end
     styles_dirty = false
     last_style_rev, last_style_w, last_style_h, last_hover_sig = style_rev, w, h, hover_sig
     styles_need_hover = false
-    local want = {} -- inst → { prop → { value, transition } }
+    local want = {} -- inst → { prop → value }
+    local want_tr = {} -- inst → { prop → TweenInfo } (sparse)
     table.clear(watched_sheets)
     local pseudo_wanted = {} -- parent → { [cls] = true }
     local pseudo_mutated = false
@@ -1949,7 +1921,7 @@ local function step_styles(style_rev, w, h, hover_sig)
         local map = pseudo_kids[parent]
         local pk = map and map[cls]
         if pk then
-            local ok_p, pp = pcall(function() return pk.Parent end)
+            local ok_p, pp = pcall(get_parent, pk)
             if ok_p and pp == parent then
                 pseudo_wanted[parent] = pseudo_wanted[parent] or {}
                 pseudo_wanted[parent][cls] = true
@@ -1974,18 +1946,17 @@ local function step_styles(style_rev, w, h, hover_sig)
         return inst
     end
     local screen = Vector2.new(w, h - 58)
-    sx = { cls = {}, name = {}, tags = {}, par = {}, inroot = nil }
-    -- Rules per sheet, read once per restyle (CoreScripts link one sheet
-    -- from ~20 places).
-    local sheet_memo = {}
+    -- Rules per sheet, cached across restyles until a sheet/rule/derive/query changes.
     local function sheet_rules(sheet)
-        local mm = sheet_memo[sheet]
+        local mm = sheet_cache[sheet]
         if mm then return mm end
         local rules, sheets = {}, {}
         G.profile_step(3, collect_rules, sheet, rules, sheets, {})
         local anchored = false
+        local rule_idx = {}
         for i, e in rules do
             local r = e.rule
+            rule_idx[r] = i
             e.seq = i
             e.sel = r.Selector or ""
             e.query = r:FindFirstAncestorWhichIsA("StyleQuery")
@@ -1996,261 +1967,214 @@ local function step_styles(style_rev, w, h, hover_sig)
                 end
             end
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored }
-        sheet_memo[sheet] = mm
+        for _, e in rules do
+            if e.parent then e.parent_idx = rule_idx[e.parent] end
+        end
+        local order = table.clone(rules)
+        table.sort(order, function(a, b)
+            if a.priority ~= b.priority then return a.priority < b.priority end
+            return a.seq < b.seq
+        end)
+        -- The matcher's view of each rule, shared by every link to this sheet;
+        -- `active` / `emit` are refreshed once per restyle (queries, props).
+        local specs = table.create(#rules)
+        for i, e in rules do
+            specs[i] = { sel = e.sel, parent = e.parent_idx, active = true, emit = false }
+        end
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, specs = specs, tok = {} }
+        sheet_cache[sheet] = mm
         return mm
     end
     -- A link is redundant when another link to the same sheet styles the
     -- same parent or an ancestor: that pass matches this subtree too and
     -- sets the same values (unless a top-level selector is anchored to the
     -- root with ">" or "&").
-    local active_links = {}
+    local active_links
+    G.profile_step(11, function()
+    local list = {}
     for link in links do
-        local sheet, root = link.StyleSheet, link.Parent
-        if sheet and root and not hidden_plugin_gui(link) and link:IsDescendantOf(game) then
-            table.insert(active_links, { link = link, sheet = sheet, root = root })
-        end
+        if not hidden_plugin_gui(link) then table.insert(list, link) end
     end
-    for i, a in active_links do
-        if sheet_rules(a.sheet).anchored then continue end
-        for j, b in active_links do
-            if i ~= j and b.sheet == a.sheet then
-                if (b.root == a.root and j < i) or (b.root ~= a.root and a.root:IsDescendantOf(b.root)) then
-                    a.skip = true
-                    break
-                end
-            end
-        end
+    active_links = G.style_links(list)
+    for _, a in active_links do
+        a.skip = a.covered and not sheet_rules(a.sheet).anchored
     end
+    end)
+    local focused_list = {}
+    if focused then table.insert(focused_list, focused) end
+    if selected then table.insert(focused_list, selected) end
+    if gs_state.selected_core then table.insert(focused_list, gs_state.selected_core) end
+    local refreshed = {} -- mm → true once its specs match this restyle
+    local ran_links = {} -- links that actually ran (non-skipped) this restyle
     for _, al in active_links do
         local sheet, root = al.sheet, al.root
         local mm = sheet_rules(sheet)
         for _, item in mm.sheets do watched_sheets[item] = true end
         if not al.skip then
-            local rules, sheets = mm.rules, mm.sheets
-            local nodes, n_cls, n_name, n_tags = G.style_index(root)
-            local by_tag, by_name, by_cls = {}, {}, {}
-            local inroot = {}
-            sx.inroot = inroot
-            G.profile_step(4, function()
-            local s_cls, s_name, s_tags = sx.cls, sx.name, sx.tags
-            for i, n in nodes do
-                inroot[n] = true
-                local cn, nm = n_cls[i], n_name[i]
-                s_cls[n] = cn
-                s_name[n] = nm
-                s_tags[n] = n_tags[i]
-                local ln = by_name[nm]
-                if ln then table.insert(ln, n) else by_name[nm] = { n } end
-                local lc = by_cls[cn]
-                if lc then table.insert(lc, n) else by_cls[cn] = { n } end
-                for tg in s_tags[n] do
-                    local lt = by_tag[tg]
-                    if lt then table.insert(lt, n) else by_tag[tg] = { n } end
-                end
-            end
-            end)
-            -- Candidates for a compound: by #Name, else the rarest .tag,
-            -- else every node whose class IsA the compound's class.
-            local cls_cands = {}
-            local function cands_for(st)
-                if st.name then return by_name[st.name] end
-                if st.tags[1] then
-                    local best
-                    for _, tg in st.tags do
-                        local lt = by_tag[tg]
-                        if not lt then return nil end
-                        if not best or #lt < #best then best = lt end
+            ran_links[al.link] = true
+            local rules, sheets, order, tok = mm.rules, mm.sheets, mm.order, mm.tok
+            local specs = mm.specs
+            if not refreshed[mm] then
+                refreshed[mm] = true
+                local changed = false
+                for i, e in rules do
+                    local s = specs[i]
+                    local q = e.query
+                    local active = not q or query_active(q, screen)
+                    local props = rule_props[e.rule]
+                    local emit = props ~= nil and next(props) ~= nil
+                    if s.active ~= active or s.emit ~= emit then
+                        s.active, s.emit, changed = active, emit, true
                     end
-                    return best
                 end
-                if st.class then
-                    local got = cls_cands[st.class]
-                    if not got then
-                        got = {}
-                        for _, lc in by_cls do
-                            if isa_fast(lc[1], st.class) then
-                                for _, n in lc do table.insert(got, n) end
+                if changed then mm.spec_gen = (mm.spec_gen or 0) + 1 end
+            end
+            local c = match_cache[al.link]
+            if dirty_all or not c or dirty_roots[root] or c.root ~= root or c.mm ~= mm
+                or c.spec_gen ~= mm.spec_gen or c.focused ~= focused or c.selected ~= selected
+                or c.selected_core ~= gs_state.selected_core
+                or (c.need_hover and c.hover_sig ~= hover_sig)
+            then
+                local matched, pseudo, nh = G.style_match_root(root, specs, focused_list)
+                c = {
+                    root = root, mm = mm, spec_gen = mm.spec_gen, focused = focused, selected = selected,
+                    selected_core = gs_state.selected_core, hover_sig = hover_sig,
+                    matched = matched, pseudo = pseudo, need_hover = nh,
+                }
+                match_cache[al.link] = c
+            end
+            local matched_by_idx, pseudo_by_idx = c.matched, c.pseudo
+            if c.need_hover then styles_need_hover = true end
+            -- Materialise pseudo-children for ::ClassName rules (kept apart
+            -- from the matches, which may be reused next restyle).
+            local pseudo_nodes = {}
+            if next(pseudo_by_idx) then
+                G.profile_step(10, function()
+                for i, hosts in pseudo_by_idx do
+                    local list = {}
+                    pseudo_nodes[i] = list
+                    for _, pair in hosts do
+                        local pk = get_or_make_pseudo(pair[1], pair[2])
+                        if pk then table.insert(list, pk) end
+                    end
+                end
+                end)
+            end
+            local function want_all(nodes, props, tr, def_tr)
+                for _, n in nodes do
+                    local t = want[n]
+                    if not t then t = {} want[n] = t end
+                    for k, v in props do
+                        local val = v
+                        if type(v) == "string" and string.sub(v, 1, 1) == "$" then
+                            val = tok[v]
+                            if val == nil then
+                                val = resolve_token(v, sheets)
+                                if val == nil then val = NO_TOKEN end
+                                tok[v] = val
                             end
+                            if val == NO_TOKEN then val = nil end
                         end
-                        cls_cands[st.class] = got
-                    end
-                    return got
-                end
-                return nodes
-            end
-            -- Matches per rule (nested rules match inside their parent's).
-            local matched = {}
-            local order = table.clone(rules)
-            G.profile_step(5, function()
-            for _, e in order do
-                local r = e.rule
-                local active = true
-                local q = e.query
-                if q and not query_active(q, screen) then active = false end
-                local m = {}
-                local selector = active and e.sel
-                if selector and selector ~= "" then
-                    local scopes = e.parent and matched[e.parent] or nil
-                    if e.parent == nil or (scopes and next(scopes) ~= nil) then
-                        for _, alt in parse_selector(selector) do
-                            for _, st in alt do
-                                if #st.states > 0 then styles_need_hover = true end
-                            end
-                            local last = alt[#alt]
-                            if last.rel == "pseudo" and last.class then
-                                if #alt == 1 then
-                                    if scopes then
-                                        for n in scopes do
-                                            if isa_fast(n, "GuiBase2d") then
-                                                local pk = get_or_make_pseudo(n, last.class)
-                                                if pk then m[pk] = true end
-                                            end
-                                        end
-                                    end
-                                else
-                                    local prefix = pseudo_prefixes[alt]
-                                    if not prefix then
-                                        prefix = {}
-                                        for pi = 1, #alt - 1 do prefix[pi] = alt[pi] end
-                                        pseudo_prefixes[alt] = prefix
-                                    end
-                                    local cands = cands_for(prefix[#prefix])
-                                    if cands then
-                                        for _, n in cands do
-                                            if isa_fast(n, "GuiBase2d") and steps_match(prefix, n, root, scopes) then
-                                                local pk = get_or_make_pseudo(n, last.class)
-                                                if pk then m[pk] = true end
-                                            end
-                                        end
-                                    end
-                                end
-                            else
-                                local cands = cands_for(last)
-                                if cands then
-                                    for _, n in cands do
-                                        if not m[n] and steps_match(alt, n, root, scopes) then m[n] = true end
-                                    end
-                                end
+                        if val ~= nil then
+                            t[k] = val
+                            local tw = (tr and tr[k]) or def_tr
+                            if tw then
+                                local wt = want_tr[n]
+                                if not wt then wt = {} want_tr[n] = wt end
+                                wt[k] = tw
+                            elseif want_tr[n] then
+                                want_tr[n][k] = nil
                             end
                         end
                     end
                 end
-                matched[r] = m
             end
-            end)
-            table.sort(order, function(a, b)
-                if a.priority ~= b.priority then return a.priority < b.priority end
-                return a.seq < b.seq
-            end)
-            local tok = mm.tok
-            if not tok then tok = {} mm.tok = tok end
             G.profile_step(6, function()
             for _, e in order do
-                local r = e.rule
-                local props = rule_props[r]
-                if props and next(props) then
-                    local tr = rule_trans[r] or {}
-                    for n in matched[r] do
-                        local t = want[n] or {}
-                        want[n] = t
-                        for k, v in props do
-                            local val = v
-                            if type(v) == "string" and string.sub(v, 1, 1) == "$" then
-                                val = tok[v]
-                                if val == nil then
-                                    val = resolve_token(v, sheets)
-                                    if val == nil then val = NO_TOKEN end
-                                    tok[v] = val
-                                end
-                                if val == NO_TOKEN then val = nil end
-                            end
-                            if val ~= nil then t[k] = { val, tr[k] or tr["*"] } end
-                        end
+                local nodes, pnodes = matched_by_idx[e.seq], pseudo_nodes[e.seq]
+                if nodes or pnodes then
+                    local r = e.rule
+                    local props = rule_props[r]
+                    if props and next(props) then
+                        local tr = rule_trans[r]
+                        local def_tr = tr and tr["*"]
+                        if nodes then want_all(nodes, props, tr, def_tr) end
+                        if pnodes then want_all(pnodes, props, tr, def_tr) end
                     end
                 end
             end
             end)
         end
     end
-    sx = nil
-    -- Cache per-class defaults so StyleRules never overwrite explicitly set
-    -- instance properties (measured in Studio 0.747: direct property writes
-    -- always take precedence over StyleRule properties).
-    local class_defaults = step_styles_defaults
-    local function is_default_prop(inst, k, cur)
-        local cn = inst.ClassName
-        local cd = class_defaults[cn]
-        if cd == nil then
-            local ok_n, dummy = pcall(Instance.new, cn)
-            cd = ok_n and { _inst = dummy } or false
-            class_defaults[cn] = cd
-        end
-        if not cd then return false end
-        local dv = cd[k]
-        if dv == nil then
-            local ok_d, v = pcall(function() return cd._inst[k] end)
-            dv = ok_d and { v } or false
-            cd[k] = dv
-        end
-        if not dv then return false end
-        local ok_eq, eq = pcall(function() return cur == dv[1] end)
-        return ok_eq and eq
-    end
+    local all_props, dirty_props = G.style_dirty_props()
+    local recheck = all_props or style_recheck_frames > 0
     -- Apply, remembering originals; restore what nothing sets any more.
+    G.profile_step(8, function()
     for inst, props in want do
-        local orig = styled[inst] or {}
-        styled[inst] = orig
-        local last = style_targets[inst] or {}
-        style_targets[inst] = last
-        for k, e in props do
-            local ok_c, cur = pcall(function() return inst[k] end)
+        local orig = styled[inst]
+        if not orig then orig = {} styled[inst] = orig end
+        local last = style_targets[inst]
+        if not last then last = {} style_targets[inst] = last end
+        local inst_dirty = recheck or dirty_props[inst] == true
+        local inst_ov = style_overridden[inst]
+        local inst_tr = want_tr[inst]
+        for k, val in props do
+            if not inst_dirty then
+                if orig[k] ~= nil and last[k] == val then
+                    continue
+                end
+                if orig[k] == nil and inst_ov and inst_ov[k] ~= nil then
+                    continue
+                end
+            end
+            local ok_c, cur = pcall(get_prop, inst, k)
             if ok_c then
                 if orig[k] == nil then
                     -- Only style properties still at their class default.
                     if is_default_prop(inst, k, cur) then
                         orig[k] = { cur }
-                        if style_overridden[inst] then style_overridden[inst][k] = nil end
+                        if inst_ov then inst_ov[k] = nil end
                     else
-                        local ov = style_overridden[inst] or {}
-                        style_overridden[inst] = ov
-                        ov[k] = cur
+                        if not inst_ov then inst_ov = {} style_overridden[inst] = inst_ov end
+                        inst_ov[k] = cur
                     end
                 elseif last[k] ~= nil then
                     -- If a script explicitly wrote a different value, yield to it;
                     -- if it reset the property back to its class default (e.g. React
                     -- clearing a hover prop), re-apply the StyleSheet value.
-                    local ok_eq, same = pcall(function() return cur == last[k] end)
+                    local ok_eq, same = pcall(eq_val, cur, last[k])
                     if not (ok_eq and same) then
                         if is_default_prop(inst, k, cur) then
                             orig[k] = { cur }
                             last[k] = nil
-                            if style_overridden[inst] then style_overridden[inst][k] = nil end
+                            if inst_ov then inst_ov[k] = nil end
                         else
                             orig[k] = nil
                             last[k] = nil
-                            local ov = style_overridden[inst] or {}
-                            style_overridden[inst] = ov
-                            ov[k] = cur
+                            if not inst_ov then inst_ov = {} style_overridden[inst] = inst_ov end
+                            inst_ov[k] = cur
                         end
                     end
                 end
             end
-            if orig[k] and last[k] ~= e[1] then
-                last[k] = e[1]
-                if e[2] then
-                    pcall(function() svc("TweenService"):Create(inst, e[2], { [k] = e[1] }):Play() end)
+            if orig[k] and last[k] ~= val then
+                last[k] = val
+                local tw = inst_tr and inst_tr[k]
+                if tw then
+                    pcall(play_style_tween, inst, tw, k, val)
                 else
-                    pcall(function() inst[k] = e[1] end)
+                    pcall(set_prop, inst, k, val)
                 end
             end
         end
     end
+    end)
+    G.profile_step(9, function()
     for inst, orig in styled do
-        local props = want[inst] or {}
+        local props = want[inst]
         for k, o in orig do
-            if props[k] == nil then
-                if inst.Parent then pcall(function() inst[k] = o[1] end) end
+            if not props or props[k] == nil then
+                if inst.Parent then pcall(set_prop, inst, k, o[1]) end
                 orig[k] = nil
                 if style_targets[inst] then style_targets[inst][k] = nil end
             end
@@ -2260,12 +2184,13 @@ local function step_styles(style_rev, w, h, hover_sig)
             style_targets[inst] = nil
         end
     end
+    end)
     -- Clean up pseudo-children no longer matched by any ::ClassName rule.
     for parent, map in pseudo_kids do
         local keep = pseudo_wanted[parent]
         for cls, pk in map do
             if not (keep and keep[cls]) then
-                pcall(function() pk:Destroy() end)
+                pcall(destroy_inst, pk)
                 map[cls] = nil
                 styled[pk] = nil
                 style_targets[pk] = nil
@@ -2274,13 +2199,21 @@ local function step_styles(style_rev, w, h, hover_sig)
         end
         if next(map) == nil then pseudo_kids[parent] = nil end
     end
+    G.style_props_discard()
     local _, new_srev = G.style_state()
     if pseudo_mutated then
         last_style_rev = new_srev
     elseif new_srev ~= last_style_rev then
         styles_dirty = true
     end
-    G.style_watch_reset(style_watch_roots(links))
+    for link in match_cache do
+        if not ran_links[link] then match_cache[link] = nil end
+    end
+    for sheet in sheet_cache do
+        if not watched_sheets[sheet] then sheet_cache[sheet] = nil end
+    end
+    local tree_roots, sheet_roots = style_watch_roots(links)
+    G.style_watch_reset(tree_roots, sheet_roots)
 end
 
 ---------------------------------------------------------- ParticleEmitter2D
@@ -2384,10 +2317,8 @@ set["InputContext.Enabled"] = function(ctx, _, v)
 end
 local last_device = "Keyboard"
 local function binding_device(b)
-    if b.UIButton ~= nil or b.UIModifier ~= nil then return "Touch" end
     local k = b.KeyCode
-    if k ~= KEY_NONE and (k.Name:find("^Button") or k.Name:find("^Thumbstick") or k.Name:find("^DPad")) then return "Gamepad" end
-    if k ~= KEY_NONE and k.Name:find("^Touch") then return "Touch" end
+    if k ~= KEY_NONE and k.Name:find("^Button") or k.Name:find("^Thumbstick") or k.Name:find("^DPad") then return "Gamepad" end
     return "Keyboard"
 end
 get["InputAction.PreferredBinding"] = function(a)
@@ -2457,8 +2388,6 @@ local function binding_uses(b, key)
 end
 -- This frame's mouse motion and wheel input, added to held keys and sticks.
 local analog = setmetatable({}, { __mode = "k" })
--- Whether a finger holds a Bool action (below, "Fingers").
-local touch_pressed
 local function keys_value(a)
     local t = a.Type
     local value = zero_of(t)
@@ -2490,11 +2419,7 @@ local function actions_input(key, down)
                 for _, b in a:GetChildren() do
                     if b:IsA("InputBinding") and binding_uses(b, key) then
                         local value = keys_value(a)
-                        if a.Type == Enum.InputActionType.Bool then
-                            value = value or touch_pressed(a)
-                        elseif analog[a] ~= nil then
-                            value += analog[a]
-                        end
+                        if analog[a] ~= nil then value += analog[a] end
                         set_state(a, value)
                         took = true
                         break
@@ -2586,129 +2511,6 @@ local function analog_frame(dt)
         if a.Parent ~= nil then set_state(a, keys_value(a)) end
     end
 end
--- Fingers (touch screens: the engine's touch events, after the GUI had
--- them; src/play_game.rs "Fingers in Play"). Enum.KeyCode.TouchPosition
--- gives a ViewportPosition action the finger's position (Vector2(-1, -1)
--- when none; InputBinding.PointerIndex picks which of the action's
--- fingers) and a Bool action pressed while one of its fingers is down;
--- TouchDelta gives a Direction2D action a lone finger's motion (pixels ×
--- Vector2Scale × Scale ÷ dt, a rate like MouseDelta's); TouchPinch a
--- Direction1D action the change of its first two fingers' distance
--- (pixels × Scale ÷ dt). A binding's UIModifier limits it to fingers that
--- landed on that GuiButton (the DynamicThumbstick's transparent frame,
--- Active false so the GUI lets the finger through); a Bool binding's
--- UIButton presses the action while a finger that landed on that button is
--- down (TouchJump's jump button). Fingers the GUI took
--- (gameProcessedEvent) only reach UIButton / UIModifier bindings. A finger
--- is handed to the contexts by Priority when it lands; a Sink context
--- keeps it from the ones below (the thumbstick's TransformerContext,
--- priority 300 and Sink, keeps the stick finger from the camera's
--- TouchDelta and CameraPanActiveAction in CameraContext, priority 100).
--- (The module's main chunk holds close to Luau's 200 locals: sections whose
--- names are used nowhere else sit in `do` blocks, their one entry point
--- declared ahead.)
-local touch_input
-do
-local fingers = {}      -- id → { x, y, began_on = { [GuiButton] = true }, gpe, order, actions = { [action] = binding } }
-local finger_seq = 0
-local TOUCH_KEYS = { TouchPosition = true, TouchDelta = true, TouchPinch = true }
-local function finger_uses(b, f)
-    local uib = b.UIButton
-    if uib ~= nil then return f.began_on[uib] == true end
-    local k = b.KeyCode
-    if k == KEY_NONE or not TOUCH_KEYS[k.Name] then return false end
-    local uim = b.UIModifier
-    if uim ~= nil then return f.began_on[uim] == true end
-    return not f.gpe
-end
-local function assign_finger(f)
-    f.actions = {}
-    local ctxs = {}
-    for c in tracked.InputContext do
-        if c.Enabled and c:IsDescendantOf(game) then table.insert(ctxs, c) end
-    end
-    table.sort(ctxs, function(a, b) return a.Priority > b.Priority end)
-    for _, ctx in ctxs do
-        local took = false
-        for _, a in ctx:GetChildren() do
-            if a:IsA("InputAction") and a.Enabled then
-                for _, b in a:GetChildren() do
-                    if b:IsA("InputBinding") and b.Type ~= Enum.InputBindingType.Scriptable and finger_uses(b, f) then
-                        f.actions[a] = b
-                        took = true
-                        break
-                    end
-                end
-            end
-        end
-        if took and ctx.Sink then break end
-    end
-end
--- The action's fingers, in landing order.
-local function action_fingers(a)
-    local list = {}
-    for _, f in fingers do
-        if f.actions[a] then table.insert(list, f) end
-    end
-    table.sort(list, function(p, q) return p.order < q.order end)
-    return list
-end
-touch_pressed = function(a)
-    for _, f in fingers do
-        if f.actions[a] then return true end
-    end
-    return false
-end
-local function touch_update(a, b, moved, dx, dy)
-    if not action_live(a) then return end
-    local t = a.Type
-    local list = action_fingers(a)
-    if t == Enum.InputActionType.Bool then
-        set_state(a, #list > 0 or keys_value(a) == true)
-    elseif t == Enum.InputActionType.ViewportPosition then
-        local f = list[(tonumber(b.PointerIndex) or 0) + 1]
-        set_state(a, f and viewport_pos(f.x, f.y) or Vector2.new(-1, -1))
-    elseif t == Enum.InputActionType.Direction2D and b.KeyCode == Enum.KeyCode.TouchDelta then
-        if moved and #list == 1 and list[1] == moved and (dx ~= 0 or dy ~= 0) then
-            analog[a] = (analog[a] or Vector2.zero) + Vector2.new(dx, dy) * b.Vector2Scale * b.Scale / frame_dt
-            set_state(a, keys_value(a) + analog[a])
-        end
-    elseif t == Enum.InputActionType.Direction1D and b.KeyCode == Enum.KeyCode.TouchPinch then
-        if moved and #list >= 2 and (moved == list[1] or moved == list[2]) then
-            local p, q = list[1], list[2]
-            local now = Vector2.new(p.x - q.x, p.y - q.y).Magnitude
-            local other = moved == p and q or p
-            local before = Vector2.new(moved.x - dx - other.x, moved.y - dy - other.y).Magnitude
-            local d = now - before
-            if d ~= 0 then
-                analog[a] = (analog[a] or 0) + d * b.Scale / frame_dt
-                set_state(a, keys_value(a) + analog[a])
-            end
-        end
-    end
-end
-touch_input = function(state, id, x, y, dx, dy, gpe, began_on)
-    if state == "Begin" then
-        finger_seq += 1
-        local f = { x = x, y = y, began_on = {}, gpe = gpe == true, order = finger_seq, actions = {} }
-        for _, btn in began_on or {} do f.began_on[btn] = true end
-        fingers[id] = f
-        assign_finger(f)
-        for a, b in f.actions do touch_update(a, b, nil, 0, 0) end
-    elseif state == "Change" then
-        local f = fingers[id]
-        if not f then return end
-        f.x, f.y = x, y
-        for a, b in f.actions do touch_update(a, b, f, dx, dy) end
-    else
-        local f = fingers[id]
-        if not f then return end
-        fingers[id] = nil
-        f.x, f.y = x, y
-        for a, b in f.actions do touch_update(a, b, nil, 0, 0) end
-    end
-end
-end
 local mouse_keys = { MouseButton1 = "MouseLeftButton", MouseButton2 = "MouseRightButton", MouseButton3 = "MouseMiddleButton" }
 -- A GuiButton pressed (MouseButton1Down) or let go (MouseButton1Up) drives
 -- the actions bound to it through UIButton / UIModifier, with the same
@@ -2787,17 +2589,6 @@ do
             local ok, err = pcall(on_input, state, uit, key, x, y, z, gpe, dx, dy)
             if not ok then log("error", "gui_input: " .. tostring(err)) end
             return inner(state, uit, key, x, y, z, dx, dy, gpe)
-        end
-    end
-    -- (a touch screen's fingers, library.luau; the simulated device's
-    -- mouse-as-touch has its own section below)
-    local finger_inner = __rs_finger_event
-    if finger_inner then
-        __rs_finger_event = function(state, id, x, y, dx, dy, gpe, began_on)
-            local ok, err = pcall(touch_input, state, id, x, y, dx, dy, gpe, began_on)
-            if not ok then log("error", "gui_input: " .. tostring(err)) end
-            last_device = "Touch"
-            return finger_inner(state, id, x, y, dx, dy, gpe, began_on)
         end
     end
     local frame_end = __rs_input_frame_end
@@ -2954,7 +2745,6 @@ end
 methods["GamepadService.DisableGamepadCursor"] = function(self)
     if self.GamepadCursorEnabled then __rs_set_raw(self, "GamepadCursorEnabled", false) end
 end
-do
 local function pad_index(t)
     if typeof(t) ~= "EnumItem" then return nil end
     local n = t.Name:match("^Gamepad(%d)$")
@@ -2987,7 +2777,6 @@ methods["HapticService.GetMotor"] = function(_, t, motor)
     if not v then return end
     return table.unpack(v, 1, v.n)
 end
-end
 -- HapticEffect: in the DataModel, a play ends after its type's length
 -- (Studio: UIHover 35 ms, UIClick 55, UINotification 0.4 s, collision 0.3,
 -- explosion 0.8, Custom at once); Looped plays until Stop.
@@ -3019,7 +2808,6 @@ local function step_fx()
 end
 
 ------------------------------------------------------------------- VRService
-do
 local touchpad = {}
 methods["VRService.GetTouchpadMode"] = function(_, pad)
     if typeof(pad) ~= "EnumItem" then error("Unable to cast value to token", 0) end
@@ -3041,17 +2829,14 @@ set["VRService.GuiInputUserCFrame"] = function(vr, _, v)
     if v ~= gui_input_cf then gui_input_cf = v changed(vr, "GuiInputUserCFrame") end
     return true
 end
-end
 
 ------------------------------------------------------------ Dialog
-do
 local dialog_use = setmetatable({}, { __mode = "k" })
 get["Dialog.InUse"] = function(d) return dialog_use[d] == true end
 set["Dialog.InUse"] = function(d, _, v)
     v = v == true
     if (dialog_use[d] == true) ~= v then dialog_use[d] = v changed(d, "InUse") end
     return true
-end
 end
 local dialog_players = setmetatable({}, { __mode = "k" })
 methods["Dialog.GetCurrentPlayers"] = function(d)
@@ -3226,44 +3011,30 @@ local function start_dialog_ui()
     local p = local_player()
     local pg = p and p:FindFirstChildOfClass("PlayerGui")
     if not pg then return end
-    local cg = svc("CoreGui")
-    if not cg then return end
     dialog_ui_started = true
     dialog_added, dialog_removed = Instance.new("BindableEvent"), Instance.new("BindableEvent")
-    -- Roblox's client keeps these in CoreGui, out of the game's PlayerGui:
-    -- the engine-made RobloxGui with ControlFrame.BottomLeftControl at
-    -- (0, 0, 1, -46), 130 × 46 (the CoreScripts' own when they are on,
-    -- core_scripts.rs ensure_roblox_gui; a stand-in otherwise), and the
-    -- dialog bubbles (BillboardGuis MainBotChatScript2 parents to CoreGui;
-    -- a ScreenGui holds them here).
-    local rg = cg:FindFirstChild("RobloxGui")
-    if not rg then
-        rg = Instance.new("ScreenGui")
-        rg.Name = "RobloxGui"
-        rg.ResetOnSpawn = false
-        rg.DisplayOrder = 100000
-    end
-    local cf = rg:FindFirstChild("ControlFrame")
-    if not cf then
-        cf = Instance.new("Frame")
-        cf.Name = "ControlFrame"
-        cf.Size = UDim2.fromScale(1, 1)
-        cf.BackgroundTransparency = 1
-        cf.Parent = rg
-    end
-    if not cf:FindFirstChild("BottomLeftControl") then
-        local bl = Instance.new("Frame")
-        bl.Name = "BottomLeftControl"
-        bl.Position = UDim2.new(0, 0, 1, -46)
-        bl.Size = UDim2.fromOffset(130, 46)
-        bl.BackgroundTransparency = 1
-        bl.Parent = cf
-    end
+    -- RobloxGui stand-in: Studio's has ControlFrame.BottomLeftControl at
+    -- (0, 0, 1, -46), 130 × 46.
+    local rg = Instance.new("ScreenGui")
+    rg.Name = "RobloxGui"
+    rg.ResetOnSpawn = false
+    rg.DisplayOrder = 100000
+    local cf = Instance.new("Frame")
+    cf.Name = "ControlFrame"
+    cf.Size = UDim2.fromScale(1, 1)
+    cf.BackgroundTransparency = 1
+    cf.Parent = rg
+    local bl = Instance.new("Frame")
+    bl.Name = "BottomLeftControl"
+    bl.Position = UDim2.new(0, 0, 1, -46)
+    bl.Size = UDim2.fromOffset(130, 46)
+    bl.BackgroundTransparency = 1
+    bl.Parent = cf
     local holder = Instance.new("ScreenGui")
     holder.Name = "DialogBubbles"
     holder.ResetOnSpawn = false
-    holder.Parent = cg
-    if rg.Parent ~= cg then rg.Parent = cg end
+    holder.Parent = pg
+    rg.Parent = pg
     local rrs = {}
     local remote = {}
     function remote:FireServer(dialog, on)
@@ -3317,27 +3088,502 @@ local function start_dialog_ui()
     end
 end
 
--- ContextActionService's touch buttons without Roblox's CoreScripts
--- (domains/context_action_touch.luau; with them on, their
--- ContextActionTouch draws the buttons): started once, in Play on a touch
--- screen, when the LocalPlayer's PlayerGui is there. G.touch_buttons_ui
--- is nil when there is nothing to draw.
-local touch_buttons_started = false
-local function start_touch_buttons()
-    if touch_buttons_started then return end
-    local p = local_player()
-    local pg = p and p:FindFirstChildOfClass("PlayerGui")
-    if not pg then return end
-    touch_buttons_started = true
-    local ok, f = pcall(G.touch_buttons_ui)
-    if ok and f then
-        task.spawn(f, pg)
-    elseif not ok then
-        log("warn", "touch buttons: " .. tostring(f))
-    end
-end
+local prompt_ui_state = { started = false, fallback = false }
+function prompt_ui_state.start_fallback()
+    if prompt_ui_state.fallback then return end
+    prompt_ui_state.fallback = true
+    local pps = svc("ProximityPromptService")
+    if not pps then return end
+    local uis = svc("UserInputService")
+    local tween_svc = svc("TweenService")
+    local run_svc = svc("RunService")
 
-local prompt_ui_started = false
+    local BG_COLOR = Color3.new(0.07, 0.07, 0.07)
+    local CONTENT_COLOR = Color3.new(1, 1, 1)
+    local SECONDARY_COLOR = Color3.new(0.7, 0.7, 0.7)
+    local PROMPT_FONT = Enum.Font.GothamMedium
+    local TWEEN_QUICK = TweenInfo.new(0.06, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+    local TWEEN_OUT_HALF = TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local TWEEN_FAST = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    local PROGRESS_FUZZ = 0.01
+
+    local key_text_map = {
+        [Enum.KeyCode.LeftControl] = "Ctrl",
+        [Enum.KeyCode.RightControl] = "Ctrl",
+        [Enum.KeyCode.LeftAlt] = "Alt",
+        [Enum.KeyCode.RightAlt] = "Alt",
+        [Enum.KeyCode.LeftShift] = "Shift",
+        [Enum.KeyCode.RightShift] = "Shift",
+        [Enum.KeyCode.Return] = "Enter",
+        [Enum.KeyCode.Space] = "Space",
+        [Enum.KeyCode.Tab] = "Tab",
+        [Enum.KeyCode.Backspace] = "Bksp",
+        [Enum.KeyCode.PageUp] = "PgUp",
+        [Enum.KeyCode.PageDown] = "PgDn",
+        [Enum.KeyCode.Home] = "Home",
+        [Enum.KeyCode.End] = "End",
+        [Enum.KeyCode.Insert] = "Ins",
+        [Enum.KeyCode.Delete] = "Del",
+        [Enum.KeyCode.F1] = "F1", [Enum.KeyCode.F2] = "F2", [Enum.KeyCode.F3] = "F3",
+        [Enum.KeyCode.F4] = "F4", [Enum.KeyCode.F5] = "F5", [Enum.KeyCode.F6] = "F6",
+        [Enum.KeyCode.F7] = "F7", [Enum.KeyCode.F8] = "F8", [Enum.KeyCode.F9] = "F9",
+        [Enum.KeyCode.F10] = "F10", [Enum.KeyCode.F11] = "F11", [Enum.KeyCode.F12] = "F12",
+    }
+    local key_font_size = {
+        [Enum.KeyCode.LeftControl] = 12, [Enum.KeyCode.RightControl] = 12,
+        [Enum.KeyCode.LeftAlt] = 12, [Enum.KeyCode.RightAlt] = 12,
+        [Enum.KeyCode.LeftShift] = 10, [Enum.KeyCode.RightShift] = 10,
+        [Enum.KeyCode.Return] = 10, [Enum.KeyCode.Space] = 9,
+        [Enum.KeyCode.Tab] = 11, [Enum.KeyCode.Backspace] = 10,
+        [Enum.KeyCode.F10] = 12, [Enum.KeyCode.F11] = 12, [Enum.KeyCode.F12] = 12,
+        [Enum.KeyCode.PageUp] = 8, [Enum.KeyCode.PageDown] = 8,
+        [Enum.KeyCode.Home] = 8, [Enum.KeyCode.End] = 10,
+        [Enum.KeyCode.Insert] = 10, [Enum.KeyCode.Delete] = 10,
+    }
+
+    local entries = {} -- [prompt] = { cleanup }
+
+    local function get_screen_gui()
+        local player = local_player()
+        if not player then return nil end
+        local pg = player:FindFirstChildOfClass("PlayerGui")
+        if not pg then return nil end
+        local sg = pg:FindFirstChild("ProximityPrompts")
+        if sg and sg:IsA("ScreenGui") then
+            return sg
+        end
+        sg = Instance.new("ScreenGui")
+        sg.Name = "ProximityPrompts"
+        sg.ResetOnSpawn = false
+        sg.IgnoreGuiInset = true
+        sg.Parent = pg
+        return sg
+    end
+
+    local function key_label_for(kc)
+        if not kc then return "", 14 end
+        local mapped = key_text_map[kc]
+        local txt = mapped
+        if not txt and uis then
+            local ok, s = pcall(function() return uis:GetStringForKeyCode(kc) end)
+            if ok and type(s) == "string" and s ~= "" then
+                txt = s
+            end
+        end
+        if not txt or txt == "" then
+            txt = kc.Name or ""
+        end
+        local sz = key_font_size[kc] or (#txt > 2 and 10 or 14)
+        return txt, sz
+    end
+
+    local function create_progress_half(parent, left_side, fade_out, fade_in)
+        local half = Instance.new("Frame")
+        half.Size = UDim2.fromScale(0.5, 1)
+        half.Position = UDim2.fromScale(left_side and 0 or 0.5, 0)
+        half.BackgroundTransparency = 1
+        half.ClipsDescendants = true
+        half.Visible = false
+        half.Parent = parent
+
+        local ring = Instance.new("Frame")
+        ring.BackgroundTransparency = 1
+        ring.Size = UDim2.fromOffset(52, 52)
+        ring.Position = UDim2.fromOffset(left_side and 3 or -26, 3)
+        ring.Parent = half
+
+        local corner = Instance.new("UICorner")
+        corner.CornerRadius = UDim.new(0.5, 0)
+        corner.Parent = ring
+
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = CONTENT_COLOR
+        stroke.Thickness = 3
+        stroke.Transparency = 0
+        stroke.Parent = ring
+
+        local grad = Instance.new("UIGradient")
+        grad.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(0.5, 0),
+            NumberSequenceKeypoint.new(0.5 + PROGRESS_FUZZ, 1),
+            NumberSequenceKeypoint.new(1, 1),
+        })
+        grad.Rotation = left_side and 180 or 0
+        grad.Parent = stroke
+
+        if tween_svc then
+            table.insert(fade_out, tween_svc:Create(stroke, TWEEN_QUICK, { Transparency = 1 }))
+            table.insert(fade_in, tween_svc:Create(stroke, TWEEN_QUICK, { Transparency = 0 }))
+        end
+        return grad, half
+    end
+
+    local function create_circular_progress(fade_out, fade_in)
+        local bar = Instance.new("Frame")
+        bar.Name = "CircularProgressBar"
+        bar.Size = UDim2.fromOffset(58, 58)
+        bar.AnchorPoint = Vector2.new(0.5, 0.5)
+        bar.Position = UDim2.fromScale(0.5, 0.5)
+        bar.BackgroundTransparency = 1
+
+        local left_grad, left_half = create_progress_half(bar, true, fade_out, fade_in)
+        local right_grad, right_half = create_progress_half(bar, false, fade_out, fade_in)
+
+        local progress = Instance.new("NumberValue")
+        progress.Name = "Progress"
+        progress.Parent = bar
+        progress.Changed:Connect(function(value)
+            local angle = math.clamp(value * 360, 0, 360)
+            left_half.Visible = progress.Value > 0.5
+            left_grad.Rotation = math.clamp(angle, 180, 360)
+            right_half.Visible = progress.Value > PROGRESS_FUZZ
+            right_grad.Rotation = math.clamp(angle, 0, 180)
+        end)
+
+        return bar
+    end
+
+    local function remove_prompt(prompt)
+        local e = entries[prompt]
+        if not e then return end
+        entries[prompt] = nil
+        e.cleanup()
+    end
+
+    local function show_prompt(prompt, input_type)
+        if not isa(prompt, "ProximityPrompt") then return end
+        if prompt.Style ~= Enum.ProximityPromptStyle.Default then return end
+        if not prompt.Parent then return end
+        local sg = get_screen_gui()
+        if not sg then return end
+        if entries[prompt] then
+            remove_prompt(prompt)
+        end
+
+        local hold_begin_tweens = {}
+        local hold_end_tweens = {}
+        local fade_out_tweens = {}
+        local fade_in_tweens = {}
+
+        local prompt_ui = Instance.new("BillboardGui")
+        prompt_ui.Name = "Prompt"
+        prompt_ui.AlwaysOnTop = true
+
+        local frame = Instance.new("Frame")
+        frame.BackgroundColor3 = BG_COLOR
+        frame.BackgroundTransparency = 1
+        frame.BorderSizePixel = 0
+        frame.AnchorPoint = Vector2.new(0.5, 0)
+        frame.Position = UDim2.fromScale(0.5, 0)
+        frame.Size = UDim2.fromScale(0, 1)
+        frame.AutomaticSize = Enum.AutomaticSize.X
+        frame.Parent = prompt_ui
+
+        local padding = Instance.new("UIPadding")
+        padding.Parent = frame
+
+        local corner = Instance.new("UICorner")
+        corner.Parent = frame
+
+        local input_frame = Instance.new("Frame")
+        input_frame.Name = "InputFrame"
+        input_frame.Size = UDim2.fromScale(1, 1)
+        input_frame.BackgroundTransparency = 1
+        input_frame.SizeConstraint = Enum.SizeConstraint.RelativeYY
+        input_frame.Parent = frame
+
+        local resizeable = Instance.new("Frame")
+        resizeable.Size = UDim2.fromScale(1, 1)
+        resizeable.Position = UDim2.fromScale(0.5, 0.5)
+        resizeable.AnchorPoint = Vector2.new(0.5, 0.5)
+        resizeable.BackgroundTransparency = 1
+        resizeable.Parent = input_frame
+
+        local scaler = Instance.new("UIScale")
+        scaler.Parent = resizeable
+
+        local scale_factor = input_type == Enum.ProximityPromptInputType.Touch and 1.6 or 1.33
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(scaler, TWEEN_FAST, { Scale = scale_factor }))
+            table.insert(hold_end_tweens, tween_svc:Create(scaler, TWEEN_FAST, { Scale = 1 }))
+        end
+
+        local list_layout = Instance.new("UIListLayout")
+        list_layout.FillDirection = Enum.FillDirection.Horizontal
+        list_layout.Padding = UDim.new(-0.25, 0)
+        list_layout.Parent = frame
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(-0.25, 0) }))
+            table.insert(hold_end_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(0, 0) }))
+            table.insert(fade_out_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(-0.25, 0) }))
+            table.insert(fade_in_tweens, tween_svc:Create(list_layout, TWEEN_FAST, { Padding = UDim.new(0, 0) }))
+        else
+            list_layout.Padding = UDim.new(0, 0)
+        end
+
+        local text_frame = Instance.new("Frame")
+        text_frame.Name = "TextFrame"
+        text_frame.Size = UDim2.fromScale(0, 1)
+        text_frame.AutomaticSize = Enum.AutomaticSize.X
+        text_frame.BackgroundTransparency = 1
+        text_frame.Parent = frame
+
+        local action_text = Instance.new("TextLabel")
+        action_text.Name = "ActionText"
+        action_text.Font = PROMPT_FONT
+        action_text.TextSize = 19
+        action_text.BackgroundTransparency = 1
+        action_text.TextTransparency = 1
+        action_text.TextColor3 = CONTENT_COLOR
+        action_text.TextXAlignment = Enum.TextXAlignment.Left
+        action_text.Size = UDim2.fromScale(0, 1)
+        action_text.AutomaticSize = Enum.AutomaticSize.X
+        action_text.Parent = text_frame
+
+        local object_text = Instance.new("TextLabel")
+        object_text.Name = "ObjectText"
+        object_text.Font = PROMPT_FONT
+        object_text.TextSize = 14
+        object_text.BackgroundTransparency = 1
+        object_text.TextTransparency = 1
+        object_text.TextColor3 = SECONDARY_COLOR
+        object_text.TextXAlignment = Enum.TextXAlignment.Left
+        object_text.Size = UDim2.fromScale(0, 1)
+        object_text.AutomaticSize = Enum.AutomaticSize.X
+        object_text.Parent = text_frame
+
+        if tween_svc then
+            table.insert(hold_begin_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 0 }))
+            table.insert(fade_out_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(action_text, TWEEN_FAST, { TextTransparency = 0 }))
+
+            table.insert(hold_begin_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 0 }))
+            table.insert(fade_out_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(object_text, TWEEN_FAST, { TextTransparency = 0 }))
+
+            table.insert(hold_begin_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 1 }))
+            table.insert(hold_end_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 0.2 }))
+            table.insert(fade_out_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(frame, TWEEN_FAST, { BackgroundTransparency = 0.2 }))
+        else
+            action_text.TextTransparency = 0
+            object_text.TextTransparency = 0
+            frame.BackgroundTransparency = 0.2
+        end
+
+        local round_frame = Instance.new("Frame")
+        round_frame.Name = "RoundFrame"
+        round_frame.Size = UDim2.fromOffset(48, 48)
+        round_frame.AnchorPoint = Vector2.new(0.5, 0.5)
+        round_frame.Position = UDim2.fromScale(0.5, 0.5)
+        round_frame.BackgroundColor3 = CONTENT_COLOR
+        round_frame.BackgroundTransparency = 1
+        round_frame.BorderSizePixel = 0
+        round_frame.Parent = resizeable
+
+        local round_corner = Instance.new("UICorner")
+        round_corner.CornerRadius = UDim.new(0.5, 0)
+        round_corner.Parent = round_frame
+
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(round_frame, TWEEN_QUICK, { BackgroundTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(round_frame, TWEEN_QUICK, { BackgroundTransparency = 0.5 }))
+        else
+            round_frame.BackgroundTransparency = 0.5
+        end
+
+        local keycap = Instance.new("Frame")
+        keycap.Name = "ButtonImage"
+        keycap.BackgroundTransparency = 1
+        keycap.Size = UDim2.fromOffset(26, 28)
+        keycap.AnchorPoint = Vector2.new(0.5, 0.5)
+        keycap.Position = UDim2.fromScale(0.5, 0.5)
+        keycap.Parent = resizeable
+
+        local keycap_corner = Instance.new("UICorner")
+        keycap_corner.CornerRadius = UDim.new(0, 5)
+        keycap_corner.Parent = keycap
+
+        local keycap_stroke = Instance.new("UIStroke")
+        keycap_stroke.Color = CONTENT_COLOR
+        keycap_stroke.Thickness = 2
+        keycap_stroke.Transparency = 1
+        keycap_stroke.Parent = keycap
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(keycap_stroke, TWEEN_QUICK, { Transparency = 0 }))
+        else
+            keycap_stroke.Transparency = 0
+        end
+
+        local button_text = Instance.new("TextLabel")
+        button_text.Name = "ButtonText"
+        button_text.AutoLocalize = false
+        button_text.Position = UDim2.fromOffset(0, -1)
+        button_text.Size = UDim2.fromScale(1, 1)
+        button_text.Font = PROMPT_FONT
+        button_text.BackgroundTransparency = 1
+        button_text.TextTransparency = 1
+        button_text.TextColor3 = CONTENT_COLOR
+        button_text.TextXAlignment = Enum.TextXAlignment.Center
+        button_text.Parent = resizeable
+        if tween_svc then
+            table.insert(fade_out_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 1 }))
+            table.insert(fade_in_tweens, tween_svc:Create(button_text, TWEEN_QUICK, { TextTransparency = 0 }))
+        else
+            button_text.TextTransparency = 0
+        end
+
+        local conns = {}
+
+        if input_type == Enum.ProximityPromptInputType.Touch or prompt.ClickablePrompt then
+            local button = Instance.new("TextButton")
+            button.BackgroundTransparency = 1
+            button.TextTransparency = 1
+            button.Text = ""
+            button.Size = UDim2.fromScale(1, 1)
+            button.Selectable = false
+            button.Parent = prompt_ui
+
+            local button_down = false
+            table.insert(conns, button.InputBegan:Connect(function(input)
+                if (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1)
+                    and input.UserInputState ~= Enum.UserInputState.Change
+                then
+                    prompt:InputHoldBegin()
+                    button_down = true
+                end
+            end))
+            table.insert(conns, button.InputEnded:Connect(function(input)
+                if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                    if button_down then
+                        button_down = false
+                        prompt:InputHoldEnd()
+                    end
+                end
+            end))
+            prompt_ui.Active = true
+        end
+
+        if prompt.HoldDuration > 0 then
+            local circle_bar = create_circular_progress(fade_out_tweens, fade_in_tweens)
+            circle_bar.Parent = resizeable
+            if tween_svc then
+                local hold_info = TweenInfo.new(prompt.HoldDuration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out)
+                table.insert(hold_begin_tweens, tween_svc:Create(circle_bar.Progress, hold_info, { Value = 1 }))
+                table.insert(hold_end_tweens, tween_svc:Create(circle_bar.Progress, TWEEN_OUT_HALF, { Value = 0 }))
+            end
+            table.insert(conns, prompt.PromptButtonHoldBegan:Connect(function()
+                for _, tw in ipairs(hold_begin_tweens) do tw:Play() end
+            end))
+            table.insert(conns, prompt.PromptButtonHoldEnded:Connect(function()
+                for _, tw in ipairs(hold_end_tweens) do tw:Play() end
+            end))
+        end
+
+        table.insert(conns, prompt.Triggered:Connect(function()
+            for _, tw in ipairs(fade_out_tweens) do tw:Play() end
+        end))
+        table.insert(conns, prompt.TriggerEnded:Connect(function()
+            for _, tw in ipairs(fade_in_tweens) do tw:Play() end
+        end))
+
+        local alive = true
+        local function update_ui()
+            if not alive then return end
+            if prompt.Parent == nil or prompt.Style ~= Enum.ProximityPromptStyle.Default then
+                remove_prompt(prompt)
+                return
+            end
+            local prompt_height = 72
+            local prompt_width = 72
+            local text_padding_right = 24
+            local action_y_offset = 0
+            local obj_str = prompt.ObjectText or ""
+            local act_str = prompt.ActionText or ""
+            if obj_str ~= "" then
+                action_y_offset = 9
+            end
+            action_text.Text = act_str
+            object_text.Text = obj_str
+            local ktxt, ksz = key_label_for(prompt.KeyboardKeyCode)
+            button_text.Text = ktxt
+            button_text.TextSize = ksz
+
+            text_padding_right = text_padding_right - action_y_offset
+            if act_str ~= "" or obj_str ~= "" then
+                padding.PaddingRight = UDim.new(0, text_padding_right)
+            else
+                padding.PaddingRight = UDim.new(0, 0)
+            end
+
+            action_text.Position = UDim2.new(0, 0, 0, action_y_offset)
+            object_text.Position = UDim2.new(0, 0, 0, -10)
+
+            prompt_ui.Adornee = prompt.Parent
+            prompt_ui.Enabled = prompt.Enabled
+            prompt_ui.Size = UDim2.fromOffset(prompt_width, prompt_height)
+            local off = prompt.UIOffset
+            prompt_ui.SizeOffset = Vector2.new(off.X / prompt_width, off.Y / prompt_height)
+
+            task.defer(function()
+                if run_svc then
+                    run_svc.RenderStepped:Wait()
+                    run_svc.RenderStepped:Wait()
+                end
+                if not alive or prompt_ui.Parent == nil then return end
+                local abs_w = frame.AbsoluteSize.X
+                if abs_w > 0 then
+                    prompt_width = abs_w
+                end
+                prompt_ui.Size = UDim2.fromOffset(prompt_width, prompt_height)
+                local o = prompt.UIOffset
+                prompt_ui.SizeOffset = Vector2.new(o.X / prompt_width, o.Y / prompt_height)
+            end)
+        end
+
+        table.insert(conns, prompt.Changed:Connect(update_ui))
+        table.insert(conns, prompt.AncestryChanged:Connect(function()
+            if prompt.Parent == nil then
+                remove_prompt(prompt)
+            else
+                prompt_ui.Adornee = prompt.Parent
+            end
+        end))
+
+        entries[prompt] = {
+            cleanup = function()
+                if not alive then return end
+                alive = false
+                for _, c in conns do
+                    pcall(function() c:Disconnect() end)
+                end
+                for _, tw in ipairs(fade_out_tweens) do
+                    pcall(function() tw:Play() end)
+                end
+                pcall(function() prompt_ui:Destroy() end)
+            end,
+        }
+
+        update_ui()
+        if entries[prompt] then
+            prompt_ui.Parent = sg
+            for _, tw in ipairs(fade_in_tweens) do
+                tw:Play()
+            end
+        end
+    end
+
+    pps.PromptShown:Connect(function(prompt, input_type)
+        show_prompt(prompt, input_type)
+    end)
+    pps.PromptHidden:Connect(function(prompt)
+        remove_prompt(prompt)
+    end)
+end
 local function preferred_prompt(candidate, current)
     return not current or candidate.alignment > current.alignment
         or (candidate.alignment == current.alignment and candidate.order < current.order)
@@ -3362,13 +3608,22 @@ local function prompt_clear(prompt, character, origin, direction)
 end
 local function step_prompts()
     if not dialog_ui_started then start_dialog_ui() end
-    if not prompt_ui_started and local_player() then
-        prompt_ui_started = true
+    if not prompt_ui_state.started and local_player() then
+        prompt_ui_state.started = true
         local ok, f = pcall(G.prompt_ui)
         if ok and f then
-            task.spawn(f)
-        elseif not ok then
-            log("warn", "ProximityPrompt UI: " .. tostring(f))
+            task.spawn(function()
+                local run_ok, run_err = xpcall(f, function(e) return tostring(e) end)
+                if not run_ok then
+                    log("warn", "ProximityPrompt UI: " .. tostring(run_err))
+                    prompt_ui_state.start_fallback()
+                end
+            end)
+        else
+            if not ok then
+                log("warn", "ProximityPrompt UI: " .. tostring(f))
+            end
+            prompt_ui_state.start_fallback()
         end
     end
     local now = G.time()
@@ -3452,37 +3707,18 @@ function M.remote_in(p, player, kind, ...)
 end
 
 ---------------------------------------------------------------------- step
--- Drops tracked instances that were destroyed (no Parent read possible).
+-- Drops tracked instances that were destroyed: natively (G.drop_gone), not
+-- a Lua call and pcall closure per key (a tree that changes every frame
+-- runs this every frame).
+local drop_gone = G.drop_gone
 local function prune()
-    for _, set_ in tracked do
-        for i in set_ do
-            if not pcall(function() return i.Parent end) then set_[i] = nil end
-        end
-    end
-    for i in shown_prompts do
-        if not pcall(function() return i.Parent end) then shown_prompts[i] = nil holds[i] = nil end
-    end
-    for d in dialog_set do
-        if not pcall(function() return d.Parent end) then dialog_set[d] = nil end
-    end
+    for _, set_ in tracked do drop_gone(set_) end
+    drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
     if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
     if press and not pcall(function() return press.a.Parent end) then press = nil end
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
     if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
-    for fx in playing_fx do
-        if not pcall(function() return fx.Parent end) then playing_fx[fx] = nil end
-    end
-    for pl in tweening do
-        if not pcall(function() return pl.Parent end) then tweening[pl] = nil end
-    end
-    for inst in styled do
-        if not pcall(function() return inst.Parent end) then styled[inst] = nil style_targets[inst] = nil end
-    end
-    for _, tbl in { rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids } do
-        for k in tbl do
-            if not pcall(function() return k.Parent end) then tbl[k] = nil end
-        end
-    end
+    drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
 end
 
 local last_prune_rev = -1
@@ -3505,10 +3741,7 @@ local function step_all(dt)
     step_drags()
     step_adorns()
     step_mouse()
-    if not edit then
-        step_prompts()
-        start_touch_buttons()
-    end
+    if not edit then step_prompts() end
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     step_ui_buttons()
     return styles_dirty

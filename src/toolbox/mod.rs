@@ -294,6 +294,9 @@ pub struct Toolbox {
     /// A card dragged into the 3D view while a plugin holds the mouse
     /// (inserted as it enters: PluginMouse.DragEnter).
     pub drag_in: Option<insert::DragIn>,
+    /// Final viewport drop target recorded when the user releases a drag
+    /// before its async download completes (job id -> release target).
+    pub pending_drop_targets: HashMap<u64, insert::Target>,
     pub player: Player,
     /// Detail pages' 3D previews.
     pub preview: preview::Previews,
@@ -336,6 +339,7 @@ impl Default for Toolbox {
             next_job: 1,
             ask: None,
             drag_in: None,
+            pending_drop_targets: HashMap::new(),
             player: Player::default(),
             preview: preview::Previews::default(),
             log: Vec::new(),

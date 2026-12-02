@@ -27,6 +27,10 @@ pub struct CameraPrefs {
     pub zoom_to_mouse: bool,
     /// Camera Pan Speed (a factor, default 1).
     pub pan_speed: f32,
+    /// Viewport mouse look sensitivity multiplier (default 1).
+    pub look_sensitivity: f32,
+    /// Invert vertical mouse look in the editor viewport (default false).
+    pub invert_y: bool,
 }
 
 impl Default for CameraPrefs {
@@ -37,6 +41,8 @@ impl Default for CameraPrefs {
             scroll_speed: mech::WHEEL_STEP,
             zoom_to_mouse: mech::WHEEL_ZOOM_TO_MOUSE,
             pan_speed: 1.0,
+            look_sensitivity: 1.0,
+            invert_y: false,
         }
     }
 }
@@ -230,23 +236,24 @@ impl Camera {
     }
 
     /// Mouse look (fly) or orbit around the focus point. Dragging right turns
-    /// the view right; dragging down tilts it down.
-    pub fn rotate(&mut self, dx: f32, dy: f32) {
-        let d = mech::LOOK_DEG_PER_PX.to_radians();
+    /// the view right; dragging down tilts it down (or up when `invert_y`).
+    pub fn rotate(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
+        let d = mech::LOOK_DEG_PER_PX.to_radians() * prefs.look_sensitivity.max(0.0);
+        let y_sign = if prefs.invert_y { -1.0 } else { 1.0 };
         let dist = self.focus_distance();
         // forward = (-sin yaw, _, -cos yaw): turning right (toward +right) needs yaw to decrease.
         self.yaw -= dx * d;
-        self.pitch = (self.pitch - dy * d).clamp(-1.55, 1.55);
+        self.pitch = (self.pitch - dy * y_sign * d).clamp(-1.55, 1.55);
         match self.mode {
             CameraMode::Fly => self.focus = self.pos + self.forward() * dist,
             CameraMode::Orbit => self.pos = self.focus - self.forward() * dist,
         }
     }
 
-    pub fn orbit(&mut self, dx: f32, dy: f32) {
+    pub fn orbit(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
         let mode = self.mode;
         self.mode = CameraMode::Orbit;
-        self.rotate(dx, dy);
+        self.rotate(dx, dy, prefs);
         self.mode = mode;
     }
 
@@ -364,5 +371,44 @@ mod view_selector_tests {
             assert!(cam.view().is_finite());
             assert!(cam.view().transform_point3(focus).truncate().length() < 1e-4);
         }
+    }
+
+    #[test]
+    fn rotate_and_orbit_respect_sensitivity_and_invert_y() {
+        let mut base = Camera::default();
+        base.yaw = 0.0;
+        base.pitch = 0.0;
+        let mut scaled = base.clone();
+        let mut inverted = base.clone();
+
+        base.rotate(100.0, 40.0, &CameraPrefs::default());
+        scaled.rotate(
+            100.0,
+            40.0,
+            &CameraPrefs { look_sensitivity: 0.25, ..CameraPrefs::default() },
+        );
+        inverted.rotate(
+            100.0,
+            40.0,
+            &CameraPrefs { look_sensitivity: 0.5, invert_y: true, ..CameraPrefs::default() },
+        );
+
+        assert!((scaled.yaw - base.yaw * 0.25).abs() < 1e-5);
+        assert!((scaled.pitch - base.pitch * 0.25).abs() < 1e-5);
+        assert!((inverted.yaw - base.yaw * 0.5).abs() < 1e-5);
+        assert!((inverted.pitch + base.pitch * 0.5).abs() < 1e-5);
+
+        let mut orb = Camera::default();
+        orb.yaw = 0.0;
+        orb.pitch = 0.0;
+        let focus = orb.focus;
+        orb.orbit(
+            80.0,
+            20.0,
+            &CameraPrefs { look_sensitivity: 0.1, invert_y: true, ..CameraPrefs::default() },
+        );
+        assert_eq!(orb.focus, focus);
+        assert!((orb.yaw + (80.0 * 0.1 * mech::LOOK_DEG_PER_PX).to_radians()).abs() < 1e-5);
+        assert!((orb.pitch - (20.0 * 0.1 * mech::LOOK_DEG_PER_PX).to_radians()).abs() < 1e-5);
     }
 }

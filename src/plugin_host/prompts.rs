@@ -225,10 +225,8 @@ thread_local! {
 
 struct AssetConfig {
     id: u64,
-    title: String,
-    description: String,
-    sel: Vec<rbx_dom_weak::types::Ref>,
-    status: Option<std::sync::mpsc::Receiver<Result<u64, String>>>,
+    answered: bool,
+    dlg: crate::save_to_roblox::SaveToRobloxDialog,
 }
 
 /// Pages plugins asked the browser for (OpenWikiPage), opened by `ui`.
@@ -256,93 +254,35 @@ pub fn model_upload(title: &str, description: &str, user_id: u64) -> (&'static s
 
 /// The Asset Configuration windows: Save uploads the selection on a worker
 /// thread (only from a person's click: harness answers never upload).
-fn asset_config_ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
+fn asset_config_ui(ctx: &egui::Context, _doc: &rustudio_core::doc::Document) {
     CONFIGS.with(|c| {
         let mut close = Vec::new();
         for cfg in c.borrow_mut().iter_mut() {
-            if !with(|s| s.open.iter().any(|o| o.id == cfg.id)) && cfg.status.is_none() {
+            if !cfg.answered && !with(|s| s.open.iter().any(|o| o.id == cfg.id)) {
                 close.push(cfg.id);
                 continue;
             }
-            egui::Window::new("Asset Configuration")
-                .id(egui::Id::new(("plugin_asset_config", cfg.id)))
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Title");
-                        ui.text_edit_singleline(&mut cfg.title);
-                    });
-                    ui.label("Description");
-                    ui.text_edit_multiline(&mut cfg.description);
-                    ui.label("Content Type: Development Item");
-                    if let Some(rx) = &cfg.status {
-                        match rx.try_recv() {
-                            Ok(Ok(asset)) => {
-                                ui.label(format!("Saved as asset {asset}"));
-                                close.push(cfg.id);
-                            }
-                            Ok(Err(e)) => {
-                                ui.label(format!("Upload failed: {e}"));
-                                cfg.status = None;
-                            }
-                            Err(_) => {
-                                ui.label("Uploading…");
-                            }
-                        }
-                        return;
+            match cfg.dlg.show(ctx, egui::Id::new(("plugin_asset_config", cfg.id))) {
+                crate::save_to_roblox::DialogEvent::Submitted => {
+                    if !cfg.answered {
+                        cfg.answered = true;
+                        answer(cfg.id, Answer::Text("save".into()));
                     }
-                    ui.horizontal(|ui| {
-                        let ok = !cfg.title.trim().is_empty();
-                        if ui.add_enabled(ok, egui::Button::new("Save")).clicked() {
-                            let bytes = doc.encode(&cfg.sel, false).unwrap_or_default();
-                            let (title, desc) = (cfg.title.clone(), cfg.description.clone());
-                            let (tx, rx) = std::sync::mpsc::channel();
-                            let ctx2 = ctx.clone();
-                            let _ = std::thread::Builder::new().name("save-to-roblox".into()).spawn(move || {
-                                let r = upload_model(&title, &desc, &bytes);
-                                let _ = tx.send(r);
-                                ctx2.request_repaint();
-                            });
-                            cfg.status = Some(rx);
-                            answer(cfg.id, Answer::Text("save".into()));
-                        }
-                        if ui.button("Cancel").clicked() {
-                            answer(cfg.id, Answer::Cancel);
-                            close.push(cfg.id);
-                        }
-                    });
-                });
+                }
+                crate::save_to_roblox::DialogEvent::Closed => {
+                    if !cfg.answered {
+                        cfg.answered = true;
+                        answer(cfg.id, Answer::Cancel);
+                    }
+                    close.push(cfg.id);
+                }
+                crate::save_to_roblox::DialogEvent::Open
+                | crate::save_to_roblox::DialogEvent::Published { .. }
+                | crate::save_to_roblox::DialogEvent::Failed(_) => {}
+            }
         }
         c.borrow_mut().retain(|x| !close.contains(&x.id));
     });
-}
-
-/// The upload itself (multipart `request` + `fileContent`, then the
-/// operation is polled). Not run by any check: it publishes to the account.
-fn upload_model(title: &str, description: &str, rbxm: &[u8]) -> Result<u64, String> {
-    let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
-    let c = rustudio_account::Client::open(config).map_err(|e| e.describe())?;
-    let (method, url, request) = model_upload(title, description, c.session.profile.id);
-    const B: &str = "----rustudio-model-upload-3a91";
-    let mut body = Vec::new();
-    body.extend_from_slice(format!("--{B}\r\nContent-Disposition: form-data; name=\"request\"\r\nContent-Type: application/json\r\n\r\n").as_bytes());
-    body.extend_from_slice(request.to_string().as_bytes());
-    body.extend_from_slice(format!("\r\n--{B}\r\nContent-Disposition: form-data; name=\"fileContent\"; filename=\"asset.rbxm\"\r\nContent-Type: model/x-rbxm\r\n\r\n").as_bytes());
-    body.extend_from_slice(rbxm);
-    body.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
-    let (st, text) = c
-        .session
-        .send_csrf(method, &url, &format!("multipart/form-data; boundary={B}"), &body)
-        .map_err(|e| e.to_string())?;
-    if !(200..300).contains(&st) {
-        return Err(format!("HTTP {st}: {}", text.chars().take(200).collect::<String>()));
-    }
-    let op: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let id = op.pointer("/response/assetId").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
-    match id.and_then(|s| s.parse().ok()) {
-        Some(n) => Ok(n),
-        None => Err(format!("upload answered: {}", text.chars().take(200).collect::<String>())),
-    }
 }
 
 /// Shows the dialogs plugins opened (call once a frame with the UI's
@@ -388,7 +328,11 @@ pub fn ui(ctx: &egui::Context, doc: &rustudio_core::doc::Document) {
             }
             PromptKind::ExistingAssetId { asset_type } => PICKERS.with(|p| p.borrow_mut().push((id, asset_type, String::new()))),
             PromptKind::SaveToRoblox { name } => CONFIGS.with(|c| {
-                c.borrow_mut().push(AssetConfig { id, title: name, description: String::new(), sel: doc.selection.clone(), status: None })
+                let sel = doc.selection.clone();
+                let kind = crate::save_to_roblox::infer_kind(doc, &sel);
+                let bytes = doc.encode(&sel, false).unwrap_or_default();
+                let dlg = crate::save_to_roblox::SaveToRobloxDialog::open(kind, name, bytes);
+                c.borrow_mut().push(AssetConfig { id, answered: false, dlg });
             }),
         }
     }

@@ -39,7 +39,9 @@ pub fn limb_of(name: &str) -> Option<Limb> {
     })
 }
 
-/// Joint classes that hold two parts rigidly together (one assembly).
+/// Joint classes that can hold two parts rigidly together (one assembly).
+/// Note: `AnimationConstraint` is only rigid when `IsKinematic == true`;
+/// prefer [`is_rigid_joint_inst`] when a [`Document`] is available.
 pub fn is_rigid_joint(class: &str) -> bool {
     matches!(
         class,
@@ -54,6 +56,17 @@ pub fn is_rigid_joint(class: &str) -> bool {
             | "Glue"
             | "ManualGlue"
     )
+}
+
+/// Whether joint instance `j` holds its two parts rigidly together right now.
+/// Unlike [`is_rigid_joint`], checks `AnimationConstraint.IsKinematic == true`
+/// (in Studio `AnimationConstraint.IsKinematic` defaults to `false`).
+pub fn is_rigid_joint_inst(doc: &Document, j: Ref) -> bool {
+    let Some(class) = doc.class_of(j) else { return false };
+    if class == "AnimationConstraint" {
+        return matches!(doc.prop(j, "IsKinematic"), Some(Variant::Bool(true)));
+    }
+    is_rigid_joint(class.as_str())
 }
 
 /// Whether a joint or constraint is on. WeldConstraint never saves or
@@ -87,11 +100,16 @@ pub fn attachment_part(doc: &Document, a: Ref) -> Option<Ref> {
 
 /// The two parts a rigid joint holds: Part0 / Part1 (alias-aware: files and
 /// the live wire keep a WeldConstraint's as Part0Internal / Part1Internal),
-/// or a RigidConstraint's attachments' parts.
+/// a RigidConstraint's attachments' parts, or an AnimationConstraint's
+/// (`joint_frames`: its Part0 / Part1 are derived from its attachments and
+/// neither saved nor replicated, api-dump.json; R15 rigs with
+/// StarterPlayer.AvatarJointUpgrade are jointed with them). None while
+/// either part is not in the DOM (a reference whose instance was removed,
+/// or hasn't arrived): such a joint holds nothing.
 pub fn joint_parts(doc: &Document, j: Ref) -> Option<(Ref, Ref)> {
     let class = doc.class_of(j)?;
     let pr = |k: rbx_dom_weak::Ustr| match doc.prop_key(j, k) {
-        Some(Variant::Ref(x)) if x.is_some() => Some(x),
+        Some(Variant::Ref(x)) if x.is_some() && doc.dom.get_by_ref(x).is_some() => Some(x),
         _ => None,
     };
     if class == "RigidConstraint" {
@@ -99,6 +117,9 @@ pub fn joint_parts(doc: &Document, j: Ref) -> Option<(Ref, Ref)> {
             attachment_part(doc, pr(crate::ukey!("Attachment0"))?)?,
             attachment_part(doc, pr(crate::ukey!("Attachment1"))?)?,
         ));
+    }
+    if class == "AnimationConstraint" {
+        return joint_frames(doc, j).map(|(p0, p1, _, _)| (p0, p1));
     }
     Some((pr(crate::ukey!("Part0"))?, pr(crate::ukey!("Part1"))?))
 }
@@ -121,17 +142,13 @@ pub fn joint_frames_for(doc: &Document, i: &rbx_dom_weak::Instance) -> Option<(R
         Some(Variant::CFrame(c)) => Xform::from_cframe(c),
         _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
     };
-    if i.class == "AnimationConstraint" {
+    if matches!(i.class.as_str(), "AnimationConstraint" | "RigidConstraint") {
         if let (Some(a0), Some(a1)) = (refp(crate::ukey!("Attachment0")), refp(crate::ukey!("Attachment1"))) {
-            let (i0, i1) = (doc.dom.get_by_ref(a0)?, doc.dom.get_by_ref(a1)?);
-            let (p0, p1) = (i0.parent(), i1.parent());
-            let part = |p: Ref| doc.class_of(p).is_some_and(|k| doc::is_a(&k, "BasePart"));
-            if part(p0) && part(p1) {
-                let cframe = crate::ukey!("CFrame");
-                return Some((p0, p1, cf_of(i0, cframe), cf_of(i1, cframe)));
-            }
-            return None;
+            let (p0, c0) = crate::attachment::in_part(doc, a0, true)?;
+            let (p1, c1) = crate::attachment::in_part(doc, a1, true)?;
+            return Some((p0, p1, c0, c1));
         }
+        return None;
     }
     Some((refp(crate::ukey!("Part0"))?, refp(crate::ukey!("Part1"))?, cf_of(i, crate::ukey!("C0")), cf_of(i, crate::ukey!("C1"))))
 }

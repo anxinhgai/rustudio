@@ -41,7 +41,7 @@ enum State {
     /// The mesh's bytes weren't there yet (still downloading at spawn: a character's
     /// Head asked before its mesh arrived stayed a box for good): asked again after
     /// a moment.
-    Missing(std::time::Instant),
+    Missing(rustudio_core::time::Instant),
 }
 
 struct Store {
@@ -56,6 +56,8 @@ const CACHE_VERSION: &str = "hacd-c0.01-v1";
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -87,6 +89,7 @@ fn store() -> &'static Store {
                         .insert(job, st);
                 })
                 .ok();
+        }
         }
         Store {
             states: Mutex::new(HashMap::new()),
@@ -158,9 +161,8 @@ fn save_cached(id: &str, fidelity: u32, hulls: &[Vec<Vec3>]) {
     let _ = std::fs::write(path, b);
 }
 
-/// The mesh's vertices (welded) and triangles in its unit box.
-fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
-    let tris = rustudio_core::assets::mesh_triangles(id)?;
+/// Welds unit-box triangles into indexed vertices + faces.
+fn weld_unit_triangles(tris: &[[Vec3; 3]]) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
     let mut index: HashMap<[u32; 3], u32> = HashMap::new();
     let mut verts = Vec::new();
     let mut faces = Vec::with_capacity(tris.len());
@@ -178,6 +180,80 @@ fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
         }
     }
     (!faces.is_empty()).then_some((verts, faces))
+}
+
+/// The mesh's vertices (welded) and triangles in its unit box.
+fn mesh_geometry(id: &str) -> Option<(Vec<rp::Vector>, Vec<[u32; 3]>)> {
+    let tris = rustudio_core::assets::mesh_triangles(id)?;
+    weld_unit_triangles(&tris)
+}
+
+/// Normalizes raw triangle-list vertex positions into the unit box `[-0.5, 0.5]`
+/// (matching `assets::mesh_triangles`) and computes convex hulls for `fidelity`.
+pub fn compute_from_positions(positions: &[Vec3], fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
+    if positions.len() < 3 {
+        return None;
+    }
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for &p in positions {
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let centre = (lo + hi) * 0.5;
+    let ext = (hi - lo).max(Vec3::splat(1e-5));
+    let mut tris = Vec::with_capacity(positions.len() / 3);
+    for c in positions.chunks_exact(3) {
+        if c.iter().all(|p| p.is_finite()) {
+            tris.push([
+                (c[0] - centre) / ext,
+                (c[1] - centre) / ext,
+                (c[2] - centre) / ext,
+            ]);
+        }
+    }
+    let (verts, faces) = weld_unit_triangles(&tris)?;
+    decompose_geometry(&verts, &faces, fidelity, "<inline>")
+}
+
+fn decompose_geometry(
+    verts: &[rp::Vector],
+    faces: &[[u32; 3]],
+    fidelity: u32,
+    label: &str,
+) -> Option<Vec<Vec<Vec3>>> {
+    if fidelity != FIDELITY_HULL && is_convex(verts, faces) {
+        return Some(vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]);
+    }
+    let hulls: Vec<Vec<Vec3>> = if fidelity == FIDELITY_HULL {
+        vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+    } else {
+        let decomposed = rustudio_core::crash::recoverable(|| {
+            let decomp = VHACD::decompose(&params(fidelity), verts, faces, true);
+            decomp
+                .compute_exact_convex_hulls(verts, faces)
+                .into_iter()
+                .map(|(pts, _)| {
+                    pts.iter()
+                        .map(|v| Vec3::new(v.x, v.y, v.z))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|p| p.len() >= 4)
+                .collect::<Vec<_>>()
+        });
+        match decomposed {
+            Ok(h) => h,
+            Err(_) => {
+                eprintln!("collision: decomposition of {label} failed; using its convex hull");
+                vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
+            }
+        }
+    };
+    (!hulls.is_empty()).then_some(hulls)
 }
 
 /// How far (unit box) a mesh's surface may dip under its convex hull and
@@ -241,38 +317,7 @@ fn compute(id: &str, fidelity: u32) -> Option<Vec<Vec<Vec3>>> {
         return Some(h);
     }
     let (verts, faces) = geometry.or_else(|| mesh_geometry(id))?;
-    let hulls: Vec<Vec<Vec3>> = if fidelity == FIDELITY_HULL {
-        vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
-    } else {
-        // parry's VHACD can panic on some meshes (an unwrap in its convex
-        // hull: "exiting an unfinished work", seen on a live Place A session Map 1
-        // mesh). That killed the collision worker, so every later mesh had
-        // no collider and the character fell through the map. One bad mesh
-        // now falls back to its single convex hull.
-        let decomposed = rustudio_core::crash::recoverable(|| {
-            let decomp = VHACD::decompose(&params(fidelity), &verts, &faces, true);
-            decomp
-                .compute_exact_convex_hulls(&verts, &faces)
-                .into_iter()
-                .map(|(pts, _)| {
-                    pts.iter()
-                        .map(|v| Vec3::new(v.x, v.y, v.z))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|p| p.len() >= 4)
-                .collect::<Vec<_>>()
-        });
-        match decomposed {
-            Ok(h) => h,
-            Err(_) => {
-                eprintln!("collision: decomposition of {id} failed; using its convex hull");
-                vec![verts.iter().map(|v| Vec3::new(v.x, v.y, v.z)).collect()]
-            }
-        }
-    };
-    if hulls.is_empty() {
-        return None;
-    }
+    let hulls = decompose_geometry(&verts, &faces, fidelity, id)?;
     save_cached(id, fidelity, &hulls);
     Some(hulls)
 }
@@ -286,9 +331,45 @@ pub enum Lookup {
     Unavailable,
 }
 
+/// True while a mesh collider is waiting on background work (V-HACD on native,
+/// or async mesh download on single-threaded `wasm32`).
+pub fn is_pending(id: &str, fidelity: u32) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_some() {
+            return false;
+        }
+        return rustudio_core::assets::asset_ref(id).is_some_and(|a| {
+            matches!(
+                rustudio_core::assets::public_prefetch(a.id),
+                rustudio_core::assets::Fetch::Pending
+            )
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        matches!(hulls(id, fidelity), Lookup::Pending)
+    }
+}
+
 /// The convex pieces for a mesh at a fidelity (Hull, Default or Precise),
 /// starting the work in the background the first time.
 pub fn hulls(id: &str, fidelity: u32) -> Lookup {
+    // On single-threaded wasm32 there are no V-HACD worker threads; wait for
+    // remote mesh bytes via async prefetch, then compute a fast convex hull
+    // inline (anchored Default/Precise parts use `col::trimesh` in physics.rs).
+    #[cfg(target_arch = "wasm32")]
+    let fidelity = {
+        let _ = fidelity;
+        if rustudio_core::assets::mesh_triangles(id).is_none() {
+            if is_pending(id, FIDELITY_HULL) {
+                return Lookup::Pending;
+            }
+            return Lookup::Unavailable;
+        }
+        FIDELITY_HULL
+    };
     let s = store();
     let key = (id.to_string(), fidelity);
     {
@@ -304,7 +385,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
         if fidelity == FIDELITY_HULL {
             let st = match compute(id, fidelity) {
                 Some(h) => State::Ready(Arc::new(h)),
-                None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(std::time::Instant::now()),
+                None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(rustudio_core::time::Instant::now()),
                 None => State::Failed,
             };
             states.insert(key, st.clone());
@@ -314,7 +395,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
             };
         }
         if rustudio_core::assets::mesh_triangles(id).is_none() {
-            states.insert(key, State::Missing(std::time::Instant::now()));
+            states.insert(key, State::Missing(rustudio_core::time::Instant::now()));
             return Lookup::Unavailable;
         }
         states.insert(key.clone(), State::Pending);
@@ -327,7 +408,7 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
 /// Waits (up to `timeout`) for a pending decomposition: for tests.
 #[allow(dead_code)]
 pub fn wait_ready(id: &str, fidelity: u32, timeout: std::time::Duration) -> Lookup {
-    let start = std::time::Instant::now();
+    let start = rustudio_core::time::Instant::now();
     let mut fetched = false;
     loop {
         match hulls(id, fidelity) {

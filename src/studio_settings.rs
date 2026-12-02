@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use egui::{Color32, FontId, Pos2, Rect, Sense, Vec2};
 
@@ -222,6 +222,7 @@ pub fn init(persist: bool) {
 /// runtime calls this (through `init`; `#[cfg(test)]` code that builds one
 /// without the app's start-up calls it too).
 pub fn install_hooks() {
+    #[cfg(not(target_arch = "wasm32"))]
     // The engine's view of the store (settings() items and the runtime's
     // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
@@ -434,6 +435,8 @@ pub fn camera_prefs() -> rustudio_render::camera::CameraPrefs {
         scroll_speed: camera_scroll_speed(),
         zoom_to_mouse: camera_zoom_to_mouse(),
         pan_speed: camera_pan_speed(),
+        look_sensitivity: rustudio_core::rustudio_settings::camera_sensitivity(),
+        invert_y: rustudio_core::rustudio_settings::camera_invert_y(),
     }
 }
 
@@ -683,6 +686,7 @@ impl Dialog {
             self.open = false;
             self.editing = None;
             flush();
+            rustudio_core::rustudio_settings::flush();
         }
     }
 
@@ -1104,7 +1108,11 @@ impl Dialog {
             p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::TEXT_DIM);
             let vx = r.min.x + col;
             let vr = Rect::from_min_max(Pos2::new(vx, top.min.y), Pos2::new(top.max.x, top.max.y - 1.0));
-            let vresp = ui.interact(vr, egui::Id::new(("rustudio_option_value", i)), if disabled { Sense::hover() } else { Sense::click() });
+            let vresp = ui.interact(
+                vr,
+                egui::Id::new(("rustudio_option_value", i)),
+                if disabled || matches!(o.kind, OptKind::Float { .. }) { Sense::hover() } else { Sense::click() },
+            );
             if ui.clip_rect().intersects(vr) {
                 self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
             }
@@ -1120,6 +1128,39 @@ impl Dialog {
                     }
                     if vresp.clicked() {
                         rs::set_bool(o.key, !b);
+                    }
+                }
+                (OptKind::Float { default, min, max, slider_min, slider_max, log }, Shown::Float(current)) => {
+                    let mut val = current;
+                    let is_default = (val - default).abs() <= 1e-4;
+                    let mut reset = false;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.spacing_mut().item_spacing.x = 6.0;
+                    let reset_w = if !is_default && !disabled { 42.0 } else { 0.0 };
+                    let slider_w = (child.available_width() - 64.0 - reset_w).clamp(60.0, 180.0);
+                    child.spacing_mut().slider_width = slider_w;
+                    let slider = egui::Slider::new(&mut val, slider_min..=slider_max)
+                        .logarithmic(log)
+                        .clamping(egui::SliderClamping::Never)
+                        .custom_formatter(|n, _| rs::format_float(n as f32))
+                        .custom_parser(|s| rs::parse_float(s, min, max).map(f64::from));
+                    let resp = child.add_enabled(!disabled, slider);
+                    if resp.changed() {
+                        rs::set_float(o.key, val, default, min, max);
+                    }
+                    if !is_default && !disabled
+                        && child
+                            .add(egui::Button::new(egui::RichText::new("Reset").size(11.0).color(c::TEXT_DIM)).frame(false))
+                            .clicked()
+                    {
+                        reset = true;
+                    }
+                    if reset {
+                        rs::set_float(o.key, default, default, min, max);
                     }
                 }
                 // Editor frame limit: type any number, or pick a preset from ▾.
@@ -1297,6 +1338,7 @@ fn paint_category(ui: &egui::Ui, r: Rect, cat: &str, open: bool) {
 
 /// Reads settings().<item>.<member> for a row in the store: None for
 /// members the dialog doesn't have (the generic path answers those).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lua_get(lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<mlua::Value>> {
     use mlua::Value;
     let Some(i) = index(class, key) else { return Ok(None) };
@@ -1329,6 +1371,7 @@ pub fn lua_get(lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<m
 
 /// settings().<item>.<member> = value: Ok(Some(changed)) when the store took
 /// it (changed: the stored value differs), None for a member without a row.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lua_set(class: &str, key: &str, value: &mlua::Value) -> mlua::Result<Option<bool>> {
     use mlua::Value;
     let Some(i) = index(class, key) else { return Ok(None) };
@@ -1386,10 +1429,13 @@ pub fn lua_set(class: &str, key: &str, value: &mlua::Value) -> mlua::Result<Opti
 /// The store as the engine sees it (crates/rustudio-engine/src/domains/settings_host.rs): the hook
 /// `init` installs, for the settings() items the `services` domain answers
 /// and the runtime's ScriptTimeoutLength. One for the process.
+#[cfg(not(target_arch = "wasm32"))]
 struct Host;
 
+#[cfg(not(target_arch = "wasm32"))]
 static HOST: Host = Host;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl rustudio_engine::runtime::domains::settings_host::StudioSettingsHost for Host {
     fn lua_get(&self, lua: &mlua::Lua, class: &str, key: &str) -> mlua::Result<Option<mlua::Value>> {
         lua_get(lua, class, key)
@@ -1405,6 +1451,7 @@ impl rustudio_engine::runtime::domains::settings_host::StudioSettingsHost for Ho
 }
 
 /// An EnumItem of `en`, its number, or an item's name.
+#[cfg(not(target_arch = "wasm32"))]
 fn enum_from_lua(v: &mlua::Value, en: &str, items: &[(&str, u32, &str)]) -> Option<u32> {
     match v {
         mlua::Value::UserData(u) => {
@@ -1602,5 +1649,17 @@ mod tests {
         assert_eq!(parse(d, "Fira Mono : 14pt, Normal"), Some(Val::Font("Fira Mono".into(), 14.0)));
         let d = &DEFS[index("Studio", "Tab Width").unwrap()];
         assert_eq!(parse(d, " 2 "), Some(Val::Num(2.0)));
+    }
+
+    #[test]
+    fn search_finds_camera_sensitivity_options() {
+        let mut dlg = Dialog::default();
+        dlg.search = "sens".to_string();
+        let hits: Vec<&str> = rustudio_core::rustudio_settings::OPTS
+            .iter()
+            .filter(|o| dlg.matches_opt(o))
+            .map(|o| o.key)
+            .collect();
+        assert_eq!(hits, vec!["camera_sensitivity", "play_mouse_sensitivity"]);
     }
 }

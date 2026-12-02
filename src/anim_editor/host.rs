@@ -1,4 +1,4 @@
-//! Modular [`NativePlugin`] adapter for RusTudio's Animation Editor
+//! Modular [`NativePlugin`] adapter for Rustudio's Animation Editor
 //! (`AnimationClipEditor` 1:1 port).
 //!
 //! Runs inside [`crate::plugin_host::PluginHost`] using the same dock widget
@@ -8,6 +8,7 @@
 
 use std::any::Any;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use egui::Ui;
 use rbx_dom_weak::types::Ref;
@@ -16,10 +17,12 @@ use rustudio_core::doc::Document;
 use rustudio_core::rustudio_settings::BuiltinTool;
 use rustudio_render::render::LineVertex;
 
-use crate::anim_editor::constants::AUTOMATIC_SAVE_NAME;
+use crate::anim_editor::constants::{AUTOMATIC_SAVE_NAME, DEFAULT_ANIMATION_NAME};
+use crate::anim_editor::publish::{self, PublishCreator, PublishMsg, PublishRequest};
 use crate::anim_editor::state::{
     ActiveDialog, ImportSettingsDialogState, MigrationChoice, MigrationItem, PlayState,
-    ReduceKeyframesDialogMode, ReduceKeyframesState, RigTypeKind, ValidationSeverity,
+    PublishStatus, PublishToRobloxState, ReduceKeyframesDialogMode, ReduceKeyframesState,
+    RigTypeKind, ValidationSeverity,
 };
 use crate::anim_editor::ui_dialogs::DialogOutcome;
 use crate::anim_editor::ui_menus::MenuCommand;
@@ -43,13 +46,13 @@ const TAG_IMPORT_RBXM: &str = "import_rbxm";
 const TAG_EXPORT_RBXM: &str = "export_rbxm";
 
 fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
 
-/// Static manifest for RusTudio's modular Animation Editor plugin.
+/// Static manifest for Rustudio's modular Animation Editor plugin.
 pub const META: NativePluginMeta = NativePluginMeta {
     id: PLUGIN_ID,
     display_name: "Animation Editor",
@@ -78,9 +81,87 @@ pub fn plugin_entry() -> NativePluginEntry {
 #[derive(Default)]
 pub struct AnimationEditorPlugin {
     pub state: AnimationEditor,
+    publish_tx: Option<Sender<PublishMsg>>,
+    publish_rx: Option<Receiver<PublishMsg>>,
 }
 
 impl AnimationEditorPlugin {
+    fn publish_sender(&mut self) -> Sender<PublishMsg> {
+        if self.publish_tx.is_none() || self.publish_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.publish_tx = Some(tx);
+            self.publish_rx = Some(rx);
+        }
+        self.publish_tx.as_ref().unwrap().clone()
+    }
+
+    fn poll_publish_msgs(&mut self, ctx: &mut NativeHostCtx<'_>) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.publish_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        for msg in msgs {
+            match msg {
+                PublishMsg::CreatorsLoaded(creators) => {
+                    if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                        let prev_group = ps
+                            .creators
+                            .get(ps.creator_index)
+                            .and_then(|c| c.group_id);
+                        ps.creators = creators;
+                        ps.creator_index = ps
+                            .creators
+                            .iter()
+                            .position(|c| c.group_id == prev_group)
+                            .unwrap_or(0);
+                        ps.loading_creators = false;
+                    }
+                }
+                PublishMsg::ExistingLoaded {
+                    group_id,
+                    items,
+                    error,
+                } => {
+                    if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                        if ps.existing_loaded_for == Some(group_id) {
+                            ps.existing_animations = items;
+                            ps.existing_error = error;
+                            ps.loading_existing = false;
+                        }
+                    }
+                }
+                PublishMsg::UploadFinished(Ok(uploaded)) => {
+                    if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                        ps.status = PublishStatus::Succeeded {
+                            asset_id: uploaded.asset_id,
+                            revision_id: uploaded.revision_id,
+                            copied: false,
+                        };
+                    }
+                    let msg = format!(
+                        "Published animation to Roblox: rbxassetid://{}",
+                        uploaded.asset_id
+                    );
+                    self.state.toast.show_notice(msg.clone(), now_secs());
+                    ctx.requests.push(NativePluginRequest::Log(Level::Info, msg));
+                }
+                PublishMsg::UploadFinished(Err(err)) => {
+                    if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                        ps.status = PublishStatus::Failed(err.clone());
+                    }
+                    self.state
+                        .toast
+                        .show_notice(format!("Publish failed: {err}"), now_secs());
+                    ctx.requests.push(NativePluginRequest::Log(
+                        Level::Error,
+                        format!("Animation publish failed: {err}"),
+                    ));
+                }
+            }
+        }
+    }
     /// Attaches a rig `Model` to the Animation Editor: validates with all 9
     /// `RigValidation` rules, populates `RigCache`, checks legacy `AnimSaves`,
     /// and loads the latest saved animation (or prepares `StartScreen`).
@@ -323,6 +404,42 @@ impl AnimationEditorPlugin {
                     save: false,
                 });
             }
+            MenuCommand::PublishToRoblox => {
+                if let Some(data) = self.state.animation_data.as_ref() {
+                    let title = if data.metadata.name.trim().is_empty() {
+                        DEFAULT_ANIMATION_NAME.to_string()
+                    } else {
+                        data.metadata.name.clone()
+                    };
+                    let me_label = publish::default_creator_label();
+                    let signed_in = me_label.is_some();
+                    let creators = vec![PublishCreator {
+                        group_id: None,
+                        label: me_label.unwrap_or_else(|| "Me".to_string()),
+                    }];
+                    self.state.active_dialog =
+                        ActiveDialog::PublishToRoblox(PublishToRobloxState {
+                            title,
+                            description: String::new(),
+                            creator_index: 0,
+                            creators,
+                            loading_creators: signed_in,
+                            overwrite_mode: false,
+                            existing_asset_id_text: String::new(),
+                            existing_animations: Vec::new(),
+                            loading_existing: false,
+                            existing_error: None,
+                            existing_filter: String::new(),
+                            existing_loaded_for: None,
+                            signed_in,
+                            status: PublishStatus::Editing,
+                        });
+                    if signed_in {
+                        let tx = self.publish_sender();
+                        publish::spawn_load_creators(tx);
+                    }
+                }
+            }
             MenuCommand::ExportRbxm => {
                 let default_name = self
                     .state
@@ -464,6 +581,54 @@ impl AnimationEditorPlugin {
                     .toast
                     .show_notice("Legacy AnimSaves migration complete", now_secs());
             }
+            DialogOutcome::FetchExistingAnimations { group_id } => {
+                let tx = self.publish_sender();
+                publish::spawn_load_existing(group_id, tx);
+            }
+            DialogOutcome::SubmitPublishToRoblox {
+                title,
+                description,
+                group_id,
+                overwrite_asset_id,
+            } => {
+                let Some(mut data) = self.state.animation_data.clone() else {
+                    if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                        ps.status = PublishStatus::Failed("No animation clip loaded.".into());
+                    }
+                    return;
+                };
+                data.metadata.name = title.clone();
+                let rig_opt = self
+                    .state
+                    .rig_cache
+                    .root_ref
+                    .is_some()
+                    .then_some(&self.state.rig_cache);
+                match serialization::encode_clip_to_rbxm_bytes(&data, rig_opt) {
+                    Ok(rbxm_bytes) => {
+                        let tx = self.publish_sender();
+                        publish::spawn_upload(
+                            PublishRequest {
+                                title,
+                                description,
+                                group_id,
+                                overwrite_asset_id,
+                                rbxm_bytes,
+                            },
+                            tx,
+                        );
+                    }
+                    Err(e) => {
+                        if let ActiveDialog::PublishToRoblox(ps) = &mut self.state.active_dialog {
+                            ps.status = PublishStatus::Failed(e.clone());
+                        }
+                        ctx.requests.push(NativePluginRequest::Log(
+                            Level::Error,
+                            format!("Animation encode failed: {e}"),
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -502,6 +667,7 @@ impl NativePlugin for AnimationEditorPlugin {
     }
 
     fn tick(&mut self, ctx: &mut NativeHostCtx<'_>, widget_open: bool) {
+        self.poll_publish_msgs(ctx);
         if self.state.active && !widget_open {
             self.release(ctx.doc);
         }
@@ -509,6 +675,7 @@ impl NativePlugin for AnimationEditorPlugin {
     }
 
     fn render_widget(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
+        self.poll_publish_msgs(ctx);
         let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
         let res = ui_main::show_animation_editor_panel(ui, &mut self.state, ctx.is_playing, dt);
 

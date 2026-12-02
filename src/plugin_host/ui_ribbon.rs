@@ -102,9 +102,6 @@ pub struct PluginUi {
     pub rects: Vec<(String, Rect)>,
     pub menu_rects: Vec<(String, Rect)>,
     pub popup_rects: Vec<(u64, Rect)>,
-    /// Cache key for skipping `snapshot` on idle edit frames:
-    /// `(at, doc.id, vm.ui_rev, deferred_rev, has_vm)`.
-    last_sync: Option<(Where, u64, u64, u64, bool)>,
 }
 
 // ------------------------------------------------------------------ icons
@@ -300,7 +297,7 @@ mod elide_tests {
 }
 
 /// True when a plugin ribbon group belongs to a built-in plugin (Roblox
-/// Studio's `builtin_*.rbxm` or RusTudio's own bundled `rustudio_*` suite).
+/// Studio's `builtin_*.rbxm` or Rustudio's own bundled `rustudio_*` suite).
 /// Real Studio 0.748 routes all built-in toolbars into Home, Model, Avatar,
 /// UI, Script, or top menus (File/View/Test/Window) via `Ribbon.rbxm` and
 /// `PluginUIRelayGuard`; only user/third-party plugins belong on the Plugins
@@ -362,7 +359,7 @@ impl Editor {
         }
     }
 
-    /// Looks up a ribbon button belonging to a RusTudio bundled Luau plugin
+    /// Looks up a ribbon button belonging to a Rustudio bundled Luau plugin
     /// (`rustudio_<stem>`) matching capability `cap` (by button id or toolbar name).
     pub fn bundled_capability_button(&self, cap: &str) -> Option<&RibbonButton> {
         let want_plugin = match cap {
@@ -513,35 +510,23 @@ impl Editor {
             Some(p) => Where::Play(p.showing),
             None => Where::Edit,
         };
-        let mut rebuilt = true;
         let model = match at {
             Where::Edit => {
                 let doc = match self.game.play_saved_doc() {
                     Some(d) => d,
                     None => &self.game.doc,
                 };
-                let drev = self.plugins.deferred_rev();
-                let key = match self.plugins.edit_lua() {
-                    Some(lua) => {
-                        let rev = lua.app_data_ref::<super::vm::PluginVm>().map(|v| v.ui_rev).unwrap_or(0);
-                        (at, doc.id, rev, drev, true)
-                    }
-                    None => (at, doc.id, 0, drev, false),
-                };
-                if self.plugin_bar.last_sync == Some(key) {
-                    rebuilt = false;
-                    UiModel::default()
-                } else {
-                    self.plugin_bar.last_sync = Some(key);
-                    self.plugins.ui_model_for_edit(doc)
-                }
+                // Do not cache the Edit snapshot. A place switch destroys the
+                // old VM and creates a new one; during that transition the old
+                // and new VMs can have the same `ui_rev`. Rebuilding here is
+                // cheap and guarantees that every toolbar/button created by
+                // the current VM reaches the ribbon.
+                self.plugins.ui_model_for_edit(doc)
             }
             Where::Play(side) if self.game.has_play_worker() => {
-                self.plugin_bar.last_sync = None;
                 self.plugins.play_ribbon(side)
             }
             Where::Play(side) => {
-                self.plugin_bar.last_sync = None;
                 self.game
                     .with_play_side(side, |rt, _, _| match rustudio_engine::runtime::world(&rt.lua) {
                         Ok(w) => {
@@ -553,25 +538,34 @@ impl Editor {
                     .unwrap_or_default()
             }
         };
-        if rebuilt {
-            self.plugin_bar.model = UiModel { at: Some(at), ..model };
-            // Icons load as soon as a button or action exists (Studio reports a
-            // bad one in Output whether or not the tab is shown).
-            let mut want: Vec<(String, bool)> = Vec::new();
-            for g in &self.plugin_bar.model.groups {
-                for b in &g.buttons {
-                    want.push((b.icon.clone(), true));
-                }
+        if std::env::var_os("RUSTUDIO_PLUGIN_TRACE").is_some() && self.plugin_bar.model.groups != model.groups {
+            for g in &model.groups {
+                eprintln!(
+                    "[plugin-trace] ribbon plugin={} toolbar={} buttons={} hidden={}",
+                    g.plugin_name,
+                    g.name,
+                    g.buttons.len(),
+                    self.is_hidden_from_plugins_tab(g)
+                );
             }
-            for u in self.plugins.ui_items() {
-                match &u.kind {
-                    UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
-                    _ => {}
-                }
+        }
+        self.plugin_bar.model = UiModel { at: Some(at), ..model };
+        // Icons load as soon as a button or action exists (Studio reports a
+        // bad one in Output whether or not the tab is shown).
+        let mut want: Vec<(String, bool)> = Vec::new();
+        for g in &self.plugin_bar.model.groups {
+            for b in &g.buttons {
+                want.push((b.icon.clone(), true));
             }
-            for (id, button) in want {
-                self.plugin_bar.icons.request(&id, button);
+        }
+        for u in self.plugins.ui_items() {
+            match &u.kind {
+                UiKind::Action { icon, .. } | UiKind::Menu { icon, .. } => want.push((icon.clone(), false)),
+                _ => {}
             }
+        }
+        for (id, button) in want {
+            self.plugin_bar.icons.request(&id, button);
         }
         for line in self.plugin_bar.icons.poll() {
             self.push_log(Level::Error, line);
@@ -812,7 +806,18 @@ impl Editor {
         self.plugin_bar.was_plugins_tab = false;
     }
 
-    fn paint_plugin_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, boxr: Rect, icon: &str, tint: Color32, line: Color32) {
+    /// Plugin toolbar groups currently visible to the user (excluding hidden built-in duplicates).
+    pub(crate) fn visible_plugin_groups(&self) -> Vec<RibbonGroup> {
+        self.plugin_bar
+            .model
+            .groups
+            .iter()
+            .filter(|g| !self.is_hidden_from_plugins_tab(g))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn paint_plugin_icon(&mut self, ctx: &egui::Context, p: &egui::Painter, boxr: Rect, icon: &str, tint: Color32, line: Color32) {
         if icon.trim().is_empty() {
             // Studio's placeholder: an outlined diamond.
             let c = boxr.center();
@@ -1002,7 +1007,9 @@ pub fn tool_for_ribbon(name: &str) -> Option<Tool> {
 
 /// The UI model of a VM whose objects live in `doc`.
 pub(super) fn snapshot(lua: &mlua::Lua, doc: &rustudio_core::doc::Document) -> UiModel {
-    let groups = toolbar::ribbon(lua, doc);
+    let mut groups = toolbar::ribbon(lua, doc);
+    // Stable partition: installed/built-in plugins first, local plugins last.
+    groups.sort_by_key(|group| group.plugin_name.starts_with("user_"));
     let s = |r: Ref, k: &str| match doc.prop(r, k) {
         Some(rbx_dom_weak::types::Variant::String(s)) => s,
         _ => String::new(),

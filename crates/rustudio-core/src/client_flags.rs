@@ -1,4 +1,4 @@
-//! Roblox's published client fast flags, for the CoreScripts (core_scripts.rs).
+//! Roblox's served client fast flags, for the CoreScripts (core_scripts.rs).
 //!
 //! The CoreScripts choose their UI by fast flags (DataModel:GetFastFlag /
 //! DefineFastFlag, settings():GetFFlag): the top bar, the in-game menu and
@@ -179,6 +179,12 @@ pub fn load() -> String {
     format!("Roblox client flags: {n} ({note})")
 }
 
+#[cfg(target_arch = "wasm32")]
+fn fetch() -> Result<Vec<u8>, String> {
+    Err("client flags fetch skipped on web".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn fetch() -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -196,7 +202,7 @@ mod tests {
         "FFlagTopBarUseNewBadge": "True",
         "DFFlagOnlyDynamic": "False",
         "FFlagFiltered": "False",
-        "FFlagFiltered_PlaceFilter": "True;1818;920587237",
+        "FFlagFiltered_PlaceFilter": "True;111;222",
         "DFIntSomeRolloutPermille": "250",
         "FStringGreeting": "hello;world",
         "FIntNotANumber": "x"
@@ -209,8 +215,8 @@ mod tests {
         // The D-prefixed name answers when the plain one is missing.
         assert_eq!(f.flag("OnlyDynamic", 1), Some(false));
         // A place filter applies only in its places.
-        assert_eq!(f.flag("Filtered", 1818), Some(true));
-        assert_eq!(f.flag("Filtered", 920587237), Some(true));
+        assert_eq!(f.flag("Filtered", 111), Some(true));
+        assert_eq!(f.flag("Filtered", 222), Some(true));
         assert_eq!(f.flag("Filtered", 1), Some(false));
         assert_eq!(f.int("SomeRolloutPermille", 1), Some(250));
         // (a string keeps its semicolons: only _PlaceFilter entries split)

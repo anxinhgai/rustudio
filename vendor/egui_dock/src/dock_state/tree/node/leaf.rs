@@ -137,11 +137,26 @@ impl<Tab> LeafNode<Tab> {
     }
 
     /// Removes all tabs for which `predicate` returns `false`.
-    pub fn retain_tabs<F>(&mut self, predicate: F)
+    pub fn retain_tabs<F>(&mut self, mut predicate: F)
     where
         F: FnMut(&mut Tab) -> bool,
     {
-        self.tabs.retain_mut(predicate);
+        let mut idx = 0usize;
+        let mut new_active = 0usize;
+        let old_active = self.active.0;
+        self.tabs.retain_mut(|tab| {
+            let keep = predicate(tab);
+            if keep && idx < old_active {
+                new_active += 1;
+            }
+            idx += 1;
+            keep
+        });
+        self.active = if self.tabs.is_empty() {
+            TabIndex(0)
+        } else {
+            TabIndex(new_active.min(self.tabs.len() - 1))
+        };
     }
 
     /// Return the area and tab which is currently representing this [`LeafNode`]

@@ -122,6 +122,7 @@ pub const PLACEMENTS: &[Placement] = &[
     row("avatar_setup", "Setup", Left, &[], 0.22),
     // Bottom, under the 3D view (tool groups; Output first).
     row("output", "Output", Bottom, &[], 0.24),
+    row("drafts", "Drafts", Bottom, &[TabWith("output")], 0.24),
     row("avatar_settings", "Avatar Settings", Bottom, &[TabWith("output")], 0.24),
     // Shipped default Bottom (the survey's own Studio had moved it left).
     row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
@@ -187,6 +188,7 @@ impl Tab {
             Tab::Explorer => "explorer",
             Tab::Properties => "properties",
             Tab::Output => "output",
+            Tab::Drafts => "drafts",
             Tab::AvatarSettings => "avatar_settings",
             Tab::TerrainEditor => "terrain_editor",
             Tab::Toolbox => "toolbox",
@@ -1100,4 +1102,127 @@ fn document_close_removes_scripts_preserving_tools() {
     assert!(dock.find_tab(&Tab::Output).is_some());
     place(&mut dock, script, &panels.homes);
     assert!(dock.find_tab(&script).is_some());
+}
+
+#[test]
+fn detached_floating_panel_drags_only_from_top_bar_not_blank_body() {
+    use egui::{Event, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2, vec2};
+    use egui_dock::{DockArea, SurfaceIndex, TabViewer};
+
+    struct DummyViewer;
+    impl TabViewer for DummyViewer {
+        type Tab = Tab;
+        fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+            egui::Id::new(format!("{tab:?}"))
+        }
+        fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+            format!("{tab:?}").into()
+        }
+        fn ui(&mut self, ui: &mut egui::Ui, _tab: &mut Self::Tab) {
+            ui.allocate_space(ui.available_size());
+        }
+    }
+
+    let mut dock = DockState::new(vec![Tab::Viewport]);
+    let surf: SurfaceIndex = dock.add_window(vec![Tab::TerrainEditor, Tab::Toolbox]);
+    dock.get_window_state_mut(surf)
+        .unwrap()
+        .set_position(pos2(120.0, 120.0));
+    dock.get_window_state_mut(surf)
+        .unwrap()
+        .set_size(vec2(340.0, 260.0));
+
+    let ctx = egui::Context::default();
+    let run = |dock: &mut DockState<Tab>, events: Vec<Event>| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                DockArea::new(dock).show_inside(ui, &mut DummyViewer);
+            });
+        });
+        out.textures_delta.clear();
+    };
+    let win_rect = |ctx: &egui::Context| -> Rect {
+        ctx.memory(|mem| mem.area_rect(Id::from(format!("window {surf:?}"))))
+            .expect("floating window area rect")
+    };
+
+    run(&mut dock, vec![]);
+    run(&mut dock, vec![]);
+    let before = win_rect(&ctx);
+
+    // Dragging blank space in the panel body must NOT move the floating window.
+    let body_start = pos2(before.center().x, before.center().y + 30.0);
+    let body_end = body_start + vec2(90.0, 70.0);
+    run(
+        &mut dock,
+        vec![
+            Event::PointerMoved(body_start),
+            Event::PointerButton {
+                pos: body_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, vec![Event::PointerMoved(body_end)]);
+    run(
+        &mut dock,
+        vec![
+            Event::PointerMoved(body_end),
+            Event::PointerButton {
+                pos: body_end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, vec![]);
+    let after_body = win_rect(&ctx);
+    assert!(
+        (after_body.min - before.min).length() < 1.0,
+        "dragging blank panel body must not move window: before={before:?} after={after_body:?}"
+    );
+
+    // Dragging the empty top tab bar strip MUST move the floating window.
+    let bar_start = pos2(before.right() - 50.0, before.top() + 14.0);
+    let bar_end = bar_start + vec2(80.0, 50.0);
+    run(
+        &mut dock,
+        vec![
+            Event::PointerMoved(bar_start),
+            Event::PointerButton {
+                pos: bar_start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, vec![Event::PointerMoved(bar_end)]);
+    run(
+        &mut dock,
+        vec![
+            Event::PointerMoved(bar_end),
+            Event::PointerButton {
+                pos: bar_end,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    run(&mut dock, vec![]);
+    let after_bar = win_rect(&ctx);
+    let delta = after_bar.min - before.min;
+    assert!(
+        (delta.x - 80.0).abs() < 4.0 && (delta.y - 50.0).abs() < 4.0,
+        "dragging top bar must move floating window by ~(80, 50): delta={delta:?} before={before:?} after={after_bar:?}"
+    );
 }

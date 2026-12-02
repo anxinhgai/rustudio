@@ -7,12 +7,14 @@
 //! GetEngineFeature); the runtime's security check refuses game scripts
 //! before these run.
 //!
-//! Flag values: rustudio has none of Roblox's served flag settings, so a
-//! defined flag keeps the default its CoreScript gives (`DefineFastFlag(name,
-//! default)`), and a flag nothing defined reads false / 0 / "" (estimate:
-//! the engine's own C++ flags are unknown here). Engine features answer
-//! false: they gate engine API newer than what rustudio has, and the
-//! CoreScripts take their older path without them (estimate).
+//! Flag values: the values measured in Studio (`studio_fast_flag` /
+//! `studio_fast_int`) first, then Roblox's served client flags when Play
+//! loaded them (rustudio_core::client_flags), else the default a CoreScript
+//! gives (`DefineFastFlag(name, default)`), and a flag nothing defined reads
+//! false / 0 / "" (estimate: the engine's own C++ flags are unknown here).
+//! Engine features answer false: they gate engine API newer than what
+//! rustudio has, and the CoreScripts take their older path without them
+//! (estimate).
 
 use std::collections::HashMap;
 
@@ -38,22 +40,52 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
             inst_value(lua, r)
         })?,
     )?;
-    // The running thread's identity, and a call on a new thread at a given
-    // identity: a StarterGui SetCore/GetCore handler runs as the CoreScript
-    // that registered it (Roblox runs it in the CoreScript's context), not
-    // as the game script calling SetCore — NewChat's CoreGuiChatConnections
-    // handler asks GetEngineFeature, which a LocalScript's thread may not.
-    rs.set("identity", lua.create_function(|lua, ()| Ok(security::current(lua)))?)?;
-    rs.set(
-        "call_as",
-        lua.create_function(|lua, (ident, f, args): (u8, Function, MultiValue)| {
-            let th = crate::runtime::domains::assets_cloud::scene::create_thread(lua, f)?;
-            security::set_thread(&th, ident);
-            th.resume::<MultiValue>(args)
-        })?,
-    )?;
+    rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
     let m: Table = lua.load(include_str!("services_core.luau")).set_name("=rustudio.services.core").call(rs.clone())?;
     lua.set_named_registry_value("svc_core_impl", m)
+}
+
+/// GUAC bundles fetched this process (bundle name → its JSON object, None
+/// when the fetch failed).
+static GUAC: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+
+/// The GUAC bundle `bundle` (`app-policy`: the policy CoreScripts read through
+/// MemStorageService as `GUAC:<UserId>:<bundle>`), as the player fetches it
+/// [verified: RobloxPlayer 0.747 strings "guac-v2/v1/bundles/",
+/// "rbxasset://guac/defaultConfigs/GuacDefaultPolicy-"]. Answered
+/// anonymously (272 keys for app-policy). None when it can't be read; the
+/// caller falls back to its offline default.
+fn guac_policy(lua: &Lua, bundle: &str) -> Option<String> {
+    if let Some(v) = GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(bundle) {
+        return v.clone();
+    }
+    // Tests stay off the network: a bundle not set with set_guac_for_test is unreadable.
+    let fetched = if cfg!(test) { None } else { crate::runtime::outside_budget(lua, || fetch_guac(bundle)) };
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), fetched.clone());
+    fetched
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_guac(_bundle: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_guac(bundle: &str) -> Option<String> {
+    if !bundle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let mut r = rustudio_account::api::agent().get(&format!("https://apis.roblox.com/guac-v2/v1/bundles/{bundle}")).call().ok()?;
+    if r.status() != 200 {
+        return None;
+    }
+    let text = r.body_mut().read_to_string().ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?.is_object().then_some(text)
+}
+
+#[cfg(test)]
+pub fn set_guac_for_test(bundle: &str, json: &str) {
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), Some(json.to_string()));
 }
 
 /// The fast flags defined in this DataModel (DefineFastFlag / Int / String).
@@ -212,12 +244,48 @@ fn studio_engine_feature(feature: &str) -> bool {
     )
 }
 
+/// The DataModel's PlaceId (a `_PlaceFilter` flag's test).
+fn place_id(lua: &Lua) -> mlua::Result<i64> {
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(match d.prop(d.dom.root_ref(), "PlaceId") {
+        Some(rbx_dom_weak::types::Variant::Int64(i)) => i,
+        _ => 0,
+    })
+}
+
+/// Roblox's served value of fast flag `name`, of `like`'s kind
+/// (rustudio_core::client_flags, loaded when the CoreScripts start).
+fn served_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> {
+    let Some(f) = rustudio_core::client_flags::current() else { return Ok(None) };
+    let place = place_id(lua)?;
+    Ok(match like {
+        Fast::Flag(_) => f.flag(name, place).map(Fast::Flag),
+        Fast::Int(_) => f.int(name, place).map(Fast::Int),
+        Fast::Str(_) => f.string(name, place).map(Fast::Str),
+    })
+}
+
+/// A flag's value when nothing defined it: Studio's measured value, else
+/// Roblox's served one.
+fn known_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> {
+    let studio = match like {
+        Fast::Flag(_) => studio_fast_flag(name).map(Fast::Flag),
+        Fast::Int(_) => studio_fast_int(name).map(Fast::Int),
+        Fast::Str(_) => None,
+    };
+    match studio {
+        Some(v) => Ok(Some(v)),
+        None => served_flag(lua, name, like),
+    }
+}
+
 pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Result<MultiValue> {
     let defined = super::state(lua)?.fast_flags.0.get(flag).cloned();
     if method == "GetFFlag" {
         let b = match defined {
             Some(Fast::Flag(b)) => b,
-            _ => studio_fast_flag(flag).unwrap_or(false),
+            _ => matches!(known_flag(lua, flag, &Fast::Flag(false))?, Some(Fast::Flag(true))),
         };
         return Ok(MultiValue::from_iter([Value::Boolean(b)]));
     }
@@ -227,6 +295,12 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
         Some(Fast::Flag(b)) => b.to_string(),
         None => if let Some(i) = studio_fast_int(flag) {
             i.to_string()
+        } else if let Some(s) = rustudio_core::client_flags::current().and_then(|f| {
+            use rustudio_core::client_flags::Kind;
+            let place = place_id(lua).unwrap_or(0);
+            [Kind::Str, Kind::Int, Kind::Flag].iter().find_map(|k| f.raw(*k, flag, place)).map(|s| s.to_string())
+        }) {
+            s
         } else {
             match flag {
                 "InGameGlobalGuiInset" => "36".to_string(),
@@ -235,7 +309,8 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
                 "NewDevConsoleMaxLogCount" | "NewDevConsoleMaxHttpCount" => "500".to_string(),
                 "StudioSearchWithoutInsertionTimeSeconds" => "60".to_string(),
                 "FileMaxSizeBytes" => "20971520".to_string(),
-                _ => String::new(),
+                // The player's compiled-in default (engine_flags.rs `engine_variable`).
+                _ => rustudio_core::engine_flags::engine_variable(flag).unwrap_or_default().to_string(),
             }
         },
     };
@@ -243,6 +318,21 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
 }
 
 pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
+    // RunService:setThrottleFramerateEnabled / getThrottleFramerateEnabled:
+    // CoreScripts throttle the frame rate while their page isn't focused;
+    // the host paces frames by the flag (runtime::THROTTLE_FRAMERATE).
+    match (owner, name) {
+        ("RunService", "setThrottleFramerateEnabled") => {
+            let on = matches!(arg(args, 1), Value::Boolean(true));
+            crate::runtime::THROTTLE_FRAMERATE.store(on, std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::new());
+        }
+        ("RunService", "getThrottleFramerateEnabled") => {
+            let on = crate::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::from_iter([Value::Boolean(on)]));
+        }
+        _ => {}
+    }
     if matches!(
         owner,
         "MessageBusService"
@@ -256,6 +346,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "RbxAnalyticsService"
             | "SessionService"
             | "ExperienceService"
+            | "AppUpdateService"
             | "PolicyService"
             | "SafetyService"
             | "PermissionsService"
@@ -377,9 +468,13 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         "LoadLocalAsset" => {
             let uri = name_arg(args, name)?;
-            let path = rustudio_core::assets::resolve(&uri, None)
-                .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
-            let bytes = std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
+            let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
+                b.as_ref().clone()
+            } else {
+                let path = rustudio_core::assets::resolve(&uri, None)
+                    .ok_or_else(|| rt_err(format!("LoadLocalAsset: could not resolve '{uri}'")))?;
+                std::fs::read(&path).map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?
+            };
             let mut dom = rustudio_core::doc::Document::decode(&bytes)
                 .map_err(|e| rt_err(format!("LoadLocalAsset {uri}: {e}")))?;
             let first = dom
@@ -403,33 +498,45 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         }
         "GetLocalFileContents" => {
             let uri = name_arg(args, name)?;
-            let path = rustudio_core::assets::resolve(&uri, None)
-                .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
-            let bytes = std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?;
+            let bytes = if let Some(b) = rustudio_core::studio_vfs::read_uri(&uri) {
+                b.as_ref().clone()
+            } else {
+                let path = rustudio_core::assets::resolve(&uri, None)
+                    .ok_or_else(|| rt_err(format!("GetLocalFileContents: could not resolve '{uri}'")))?;
+                std::fs::read(&path).map_err(|e| rt_err(format!("GetLocalFileContents {uri}: {e}")))?
+            };
             Ok(MultiValue::from_iter([Value::String(lua.create_string(bytes)?)]))
         }
         "DefineFastFlag" | "DefineFastInt" | "DefineFastString" => {
             let flag = name_arg(args, name)?;
             let default = match (name, arg(args, 2)) {
-                ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(b)),
-                ("DefineFastInt", Value::Integer(i)) => Fast::Int(studio_fast_int(&flag).unwrap_or(i)),
-                ("DefineFastInt", Value::Number(n)) => Fast::Int(studio_fast_int(&flag).unwrap_or(n as i64)),
+                ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(b),
+                ("DefineFastInt", Value::Integer(i)) => Fast::Int(i),
+                ("DefineFastInt", Value::Number(n)) => Fast::Int(n as i64),
                 ("DefineFastString", Value::String(s)) => Fast::Str(s.to_str()?.to_string()),
                 _ => return Err(rt_err(format!("{name}: Argument 2 missing or nil"))),
             };
-            let v = super::state(lua)?.fast_flags.0.entry(flag).or_insert(default).clone();
+            let known = known_flag(lua, &flag, &default)?;
+            let v = super::state(lua)?.fast_flags.0.entry(flag).or_insert(known.unwrap_or(default)).clone();
             one(lua, v)
         }
         "GetFastFlag" | "GetFastInt" | "GetFastString" => {
             let flag = name_arg(args, name)?;
             let defined = super::state(lua)?.fast_flags.0.get(&flag).cloned();
+            let kind = match name {
+                "GetFastFlag" => Fast::Flag(false),
+                "GetFastInt" => Fast::Int(0),
+                _ => Fast::Str(String::new()),
+            };
+            let defined = match defined {
+                Some(v) => Some(v),
+                None => known_flag(lua, &flag, &kind)?,
+            };
             let v = match (name, defined) {
                 ("GetFastFlag", Some(v @ Fast::Flag(_)))
                 | ("GetFastInt", Some(v @ Fast::Int(_)))
                 | ("GetFastString", Some(v @ Fast::Str(_))) => v,
-                ("GetFastFlag", _) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(false)),
-                ("GetFastInt", _) => Fast::Int(studio_fast_int(&flag).unwrap_or(0)),
-                _ => Fast::Str(String::new()),
+                (_, _) => kind,
             };
             one(lua, v)
         }

@@ -1004,8 +1004,8 @@ impl PostFx {
             })
         });
 
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("postfx targets", &err.to_string());
             return;
@@ -1165,8 +1165,8 @@ impl PostFx {
             })
         });
 
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("postfx dof targets", &err.to_string());
             return false;

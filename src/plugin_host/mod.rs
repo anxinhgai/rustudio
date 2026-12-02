@@ -561,7 +561,7 @@ impl PluginHost {
         serde_json::Value::Array(out)
     }
 
-    /// Loads every bundled RusTudio Luau plugin in `dir` that isn't disabled in
+    /// Loads every bundled Rustudio Luau plugin in `dir` that isn't disabled in
     /// the Built-in Suite preferences.
     pub fn load_bundled_dir(&mut self, dir: &std::path::Path) -> Vec<Result<PluginId, String>> {
         match source::bundled_dir_order(dir) {
@@ -581,7 +581,7 @@ impl PluginHost {
         }
     }
 
-    /// Loads RusTudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
+    /// Loads Rustudio's bundled Luau plugin suite from `rustudio_suite_plugins_dir()`
     /// if the directory exists.
     pub fn load_bundled_suite(&mut self) -> Vec<Result<PluginId, String>> {
         if !self.enabled {
@@ -723,7 +723,7 @@ impl PluginHost {
     /// Edit-DataModel ribbon / shortcuts model combining running plugins with
     /// deferred built-in stubs in load order.
     pub fn ui_model_for_edit(&self, doc: &Document) -> ui_ribbon::UiModel {
-        let mut live = match self.edit_lua() {
+        let mut live = match self.edit_lua_for_document(doc) {
             Some(lua) => ui_ribbon::snapshot(lua, doc),
             None => ui_ribbon::UiModel::default(),
         };
@@ -777,6 +777,10 @@ impl PluginHost {
     /// (no document entered: don't call into the runtime with it).
     pub fn edit_lua(&self) -> Option<&mlua::Lua> {
         self.edit.as_ref().map(|e| &e.rt.lua)
+    }
+
+    pub fn edit_lua_for_document(&self, doc: &Document) -> Option<&mlua::Lua> {
+        self.edit.as_ref().filter(|e| e.doc_id == doc.id).map(|e| &e.rt.lua)
     }
 
     /// Mirrors `EditAudio`'s loaded asset lengths into the edit VM's
@@ -1532,6 +1536,7 @@ fn attribute_errors(specs: &mut [Spec], out: &[(Level, String)]) {
     let mut pending: Option<String> = None;
     for (level, text) in out {
         let t = text.trim_start_matches(STACK_MARK);
+        let t = t.strip_prefix("PluginDebugService.").unwrap_or(t);
         let msg = t.split("  —").next().unwrap_or(t).to_string();
         if *level == Level::Error {
             pending = None;
@@ -1541,6 +1546,7 @@ fn attribute_errors(specs: &mut [Spec], out: &[(Level, String)]) {
             }
         } else if let Some(rest) = t.strip_prefix("Script '") {
             if let Some(m) = pending.take() {
+                let rest = rest.strip_prefix("PluginDebugService.").unwrap_or(rest);
                 if let Some(i) = specs.iter().position(|s| rest.starts_with(&format!("{}.", s.name))) {
                     specs[i].errors.push(m);
                 }

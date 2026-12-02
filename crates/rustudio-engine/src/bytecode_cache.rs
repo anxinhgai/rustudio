@@ -106,21 +106,29 @@ pub fn get(source: &str) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = memory().lock().ok()?.map.get(&key) {
         return Some(b.clone());
     }
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let file = dir().join(format!("{hex}.luauc"));
-    let disk = source.len() >= MIN_DISK;
-    let from_disk = disk.then(|| std::fs::read(&file).ok()).flatten().filter(|b| b.first().is_some_and(|v| *v != 0));
+    let disk = !cfg!(target_arch = "wasm32") && source.len() >= MIN_DISK;
+    let file = disk.then(|| {
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        dir().join(format!("{hex}.luauc"))
+    });
+    let from_disk = file
+        .as_ref()
+        .and_then(|f| std::fs::read(f).ok())
+        .filter(|b| b.first().is_some_and(|v| *v != 0));
     let bytes = match from_disk {
         Some(b) => b,
         None => {
             // A failed compile (or Luau's error bytecode, first byte 0) goes
             // the usual way, for the usual message.
             let b = compiler().compile(source).ok().filter(|b| b.first().is_some_and(|v| *v != 0))?;
-            if disk {
+            if let Some(file) = file {
                 let _ = std::fs::create_dir_all(dir());
-                let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-                if std::fs::write(&tmp, &b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &file);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+                    if std::fs::write(&tmp, &b).is_ok() {
+                        let _ = std::fs::rename(&tmp, &file);
+                    }
                 }
             }
             b

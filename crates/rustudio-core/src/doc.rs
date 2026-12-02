@@ -3,7 +3,7 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use crate::time::{Duration, Instant};
 
 use glam::Vec3;
 use rbx_dom_weak::types::{CFrame, Color3uint8, Enum, Ref, Variant, Vector3};
@@ -136,9 +136,11 @@ pub enum Reader {
     /// The Modal GuiButtons that free the game's mouse lock
     /// (crates/rustudio-engine/src/gui_modal.rs ModalIndex).
     Modal = 27,
+    /// Property writes observed by the StyleSheet applier (`gui_input.rs`).
+    StyleProps = 28,
 }
 
-const JOURNAL_READERS: usize = Reader::Modal as usize + 1;
+const JOURNAL_READERS: usize = Reader::StyleProps as usize + 1;
 
 /// What a reader gets back: everything changed (rebuild), or the new marks.
 pub enum Marks {
@@ -180,6 +182,25 @@ pub struct Command {
     display: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use rustudio_account::CloudOrigin;
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct CloudOrigin {
+    pub universe_id: u64,
+    pub place_id: u64,
+    pub version: u64,
+    pub name: String,
+    #[serde(default)]
+    pub experience: String,
+    #[serde(default)]
+    pub root_place_id: u64,
+    pub creator_id: u64,
+    #[serde(default)]
+    pub creator_type: u32,
+}
+
 pub struct Document {
     pub dom: WeakDom,
     /// Removed instances wait here so undo can bring them back with the same refs.
@@ -189,7 +210,7 @@ pub struct Document {
     pub title: String,
     /// The place on Roblox this document is (opened from Roblox, round 27):
     /// Ctrl+S saves a new version there, Play reports its ids.
-    pub cloud: Option<rustudio_account::CloudOrigin>,
+    pub cloud: Option<CloudOrigin>,
     undo: Vec<Command>,
     redo: Vec<Command>,
     /// Bumped on every change; the renderer and panels cache against it.
@@ -389,6 +410,12 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("ScrollingFrame", "MidImage") => id("rbxasset://textures/ui/Scroll/scroll-middle.png"),
         ("ScrollingFrame", "BottomImage") => id("rbxasset://textures/ui/Scroll/scroll-bottom.png"),
         ("SurfaceAppearance", "SurfaceSlot") => Some(Variant::Int32(-1)),
+        // AnimationConstraint defaults verified in Studio 0.744: non-kinematic soft spring.
+        ("AnimationConstraint", "IsKinematic") => Some(Variant::Bool(false)),
+        ("AnimationConstraint", "LinearStrength" | "LinearDamping" | "AngularStrength" | "AngularDamping") => {
+            Some(Variant::Float32(1.0))
+        }
+        ("AnimationConstraint", "MaxForce" | "MaxTorque") => Some(Variant::Float32(10000.0)),
         // WeldConstraint serializes `State` (bit 0 = Enabled) rather than `Enabled`,
         // and BaseScript serializes `Disabled`; both default to Enabled = true in Studio.
         ("WeldConstraint", "Enabled") => Some(Variant::Bool(true)),
@@ -665,6 +692,111 @@ pub fn is_a(class: &str, base: &str) -> bool {
     if class == base {
         return true;
     }
+    // Fast O(1) paths for the hottest class queries in Play Mode, avoiding
+    // thread_local RefCell borrow + double string hash lookups.
+    match base {
+        "HandleAdornment" => {
+            return matches!(
+                class,
+                "BoxHandleAdornment"
+                    | "ConeHandleAdornment"
+                    | "CylinderHandleAdornment"
+                    | "ImageHandleAdornment"
+                    | "LineHandleAdornment"
+                    | "PyramidHandleAdornment"
+                    | "SphereHandleAdornment"
+                    | "WireframeHandleAdornment"
+            );
+        }
+        "HandlesBase" => {
+            return matches!(class, "Handles" | "ArcHandles");
+        }
+        "BaseScript" => {
+            return matches!(class, "Script" | "LocalScript" | "CoreScript");
+        }
+        "BasePart" => {
+            match class {
+                "Part"
+                | "MeshPart"
+                | "WedgePart"
+                | "CornerWedgePart"
+                | "TrussPart"
+                | "SpawnLocation"
+                | "Seat"
+                | "VehicleSeat"
+                | "UnionOperation"
+                | "NegateOperation"
+                | "IntersectOperation"
+                | "Terrain"
+                | "FlagStand"
+                | "SkateboardPlatform"
+                | "PartOperation"
+                | "FormFactorPart"
+                | "TriangleMeshPart" => return true,
+                "Model"
+                | "Folder"
+                | "Script"
+                | "LocalScript"
+                | "ModuleScript"
+                | "Humanoid"
+                | "Motor6D"
+                | "Weld"
+                | "WeldConstraint"
+                | "Attachment"
+                | "Decal"
+                | "Texture"
+                | "SpecialMesh"
+                | "SurfaceGui"
+                | "BillboardGui"
+                | "ScreenGui"
+                | "Frame"
+                | "TextLabel"
+                | "TextButton"
+                | "ImageLabel"
+                | "ImageButton"
+                | "ScrollingFrame"
+                | "Sound"
+                | "PointLight"
+                | "SpotLight"
+                | "SurfaceLight"
+                | "ParticleEmitter"
+                | "Beam"
+                | "Trail"
+                | "Highlight"
+                | "Animator"
+                | "Animation"
+                | "Accessory"
+                | "Hat"
+                | "Shirt"
+                | "Pants"
+                | "BodyColors"
+                | "NumberValue"
+                | "IntValue"
+                | "StringValue"
+                | "BoolValue"
+                | "ObjectValue"
+                | "CFrameValue"
+                | "Vector3Value"
+                | "Color3Value"
+                | "RemoteEvent"
+                | "RemoteFunction"
+                | "BindableEvent"
+                | "BindableFunction"
+                | "Tool"
+                | "Configuration"
+                | "UICorner"
+                | "UIStroke"
+                | "UIGradient"
+                | "UIListLayout"
+                | "UIGridLayout"
+                | "UIPadding"
+                | "UIAspectRatioConstraint"
+                | "HumanoidDescription" => return false,
+                _ => {}
+            }
+        }
+        _ => {}
+    }
     // Memoized: engine code asks this per part per frame in places, and
     // every script property read or method call asks it many times (each
     // engine domain checks the class). Keyed by the strings themselves,
@@ -875,6 +1007,12 @@ impl Document {
         }
     }
 
+    /// Wraps a decoded `WeakDom` (for example a standalone `.rbxm` asset on a
+    /// worker thread) without touching the editor's document list.
+    pub fn from_weak_dom(dom: WeakDom) -> Self {
+        Self::from_dom(dom, DocKind::Model, None, String::new())
+    }
+
     // -------------------------------------------------------------- journal
 
     /// Notes a property change (and bumps the revision).
@@ -972,6 +1110,41 @@ impl Document {
         };
         self.advance_mark_reader(reader);
         out
+    }
+
+    /// Visits every mark `reader` hasn't seen yet without cloning the journal
+    /// slice. Returns `false` when `reader` must rebuild from scratch (`Marks::All`).
+    pub fn visit_marks_for(&mut self, reader: Reader, mut visit: impl FnMut(&Mark)) -> bool {
+        let ok = {
+            let j = &mut self.journal;
+            if reader == Reader::Query {
+                match j.query.as_mut() {
+                    Some(q) => {
+                        for m in q.iter() {
+                            visit(m);
+                        }
+                        q.clear();
+                        true
+                    }
+                    None => {
+                        j.query = Some(Vec::new());
+                        false
+                    }
+                }
+            } else {
+                match j.read[reader as usize] {
+                    Some(pos) if pos >= j.base => {
+                        for m in &j.marks[(pos - j.base) as usize..] {
+                            visit(m);
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        };
+        self.advance_mark_reader(reader);
+        ok
     }
 
     /// Advance past changes already known to a reader, such as its own writes.
@@ -1217,18 +1390,26 @@ impl Document {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<WeakDom, String> {
-        let xml = bytes.starts_with(b"<roblox") && !bytes.starts_with(b"<roblox!");
+        let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        let start = trimmed
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(trimmed.len());
+        let head = &trimmed[start..];
+        let xml = (head.starts_with(b"<roblox") && !head.starts_with(b"<roblox!"))
+            || head.starts_with(b"<?xml");
         if xml {
-            rbx_xml::from_reader_default(Cursor::new(bytes)).map_err(|e| e.to_string())
+            rbx_xml::from_reader_default(Cursor::new(head)).map_err(|e| e.to_string())
         } else {
             // RUSTUDIO_KEEP_DEFAULTS=1 stores every value the file has, to
             // rule the leaving-out (implied_default) in or out of a bug.
             static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let keep = *KEEP.get_or_init(|| std::env::var_os("RUSTUDIO_KEEP_DEFAULTS").is_some_and(|v| v != "0"));
             let skip: &dyn Fn(&str, &str) -> Option<Variant> = if keep { &|_, _| None } else { &implied_default };
+            let clean = strip_binary_signature_chunks(bytes);
             rbx_binary::Deserializer::new()
                 .skip_defaults(skip)
-                .deserialize(Cursor::new(bytes))
+                .deserialize(Cursor::new(clean.as_ref()))
                 .map_err(|e| e.to_string())
         }
     }
@@ -1574,6 +1755,11 @@ impl Document {
         self.dom.get_by_ref(r).or_else(|| self.limbo.get_by_ref(r)).map(|i| i.class)
     }
 
+    /// The instance, also when removed to limbo (its properties still read).
+    pub fn instance_any(&self, r: Ref) -> Option<&rbx_dom_weak::Instance> {
+        self.dom.get_by_ref(r).or_else(|| self.limbo.get_by_ref(r))
+    }
+
     /// Reads a property, falling back to the class default.
     #[inline]
     pub fn prop(&self, r: Ref, name: &str) -> Option<Variant> {
@@ -1582,36 +1768,50 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        let name = key.as_str();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 7]> = std::sync::OnceLock::new();
+        let [k_enabled, k_disabled, k_ignore_gui_inset, k_screen_insets, k_material_colors, k_lighting_style, k_prioritize_lighting_quality] =
+            *SPECIAL_KEYS.get_or_init(|| {
+                [
+                    ustr("Enabled"),
+                    ustr("Disabled"),
+                    ustr("IgnoreGuiInset"),
+                    ustr("ScreenInsets"),
+                    ustr("MaterialColors"),
+                    ustr("LightingStyle"),
+                    ustr("PrioritizeLightingQuality"),
+                ]
+            });
         let inst = self.dom.get_by_ref(r)?;
-        if inst.class == "ScreenGui" && matches!(name, "IgnoreGuiInset" | "ScreenInsets") {
-            return Some(screen_insets_read(inst, name));
-        }
-        if inst.class == "WeldConstraint" && name == "Enabled" {
-            return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
-        }
-        if is_a(&inst.class, "BaseScript") && name == "Enabled" {
-            return Some(Variant::Bool(
-                !matches!(inst.properties.get(&ustr("Disabled")), Some(Variant::Bool(true)))
-                    && !matches!(inst.properties.get(&ustr("Enabled")), Some(Variant::Bool(false))),
-            ));
+        if key == k_enabled {
+            if inst.class == "WeldConstraint" {
+                return Some(Variant::Bool(crate::body::joint_enabled(self, r)));
+            }
+            if is_a(&inst.class, "BaseScript") {
+                return Some(Variant::Bool(
+                    !matches!(inst.properties.get(&k_disabled), Some(Variant::Bool(true)))
+                        && !matches!(inst.properties.get(&k_enabled), Some(Variant::Bool(false))),
+                ));
+            }
+        } else if (key == k_ignore_gui_inset || key == k_screen_insets) && inst.class == "ScreenGui" {
+            return Some(screen_insets_read(inst, key.as_str()));
         }
         if let Some(v) = inst.properties.get(&key) {
             return Some(v.clone());
         }
         // Reflection's Terrain.MaterialColors default describes the legacy
         // palette. A modern place with no saved blob uses the 2022 tints.
-        if inst.class == "Terrain" && name == "MaterialColors" && use_2022_materials(self) {
+        if key == k_material_colors && inst.class == "Terrain" && use_2022_materials(self) {
             return Some(Variant::MaterialColors(crate::terrain_mat::default_colors_2022()));
         }
-        if inst.class == "Lighting" && matches!(name, "LightingStyle" | "PrioritizeLightingQuality") {
+        if (key == k_lighting_style || key == k_prioritize_lighting_quality) && inst.class == "Lighting" {
             let (style, quality) = lighting_style_default(inst);
-            return Some(if name == "LightingStyle" {
+            return Some(if key == k_lighting_style {
                 Variant::Enum(rbx_dom_weak::types::Enum::from_u32(style))
             } else {
                 Variant::Bool(quality)
             });
         }
+        let name = key.as_str();
         // What doesn't depend on the instance (aliases, class defaults) is
         // worked out once per (class, name): the reflection walks it takes
         // were ~50 µs a part when a 50k-part map was cloned in.
@@ -2056,11 +2256,15 @@ impl Document {
         }
     }
 
-    /// Inserts clipboard bytes under `parent`; returns the new top-level refs.
-    pub fn paste(&mut self, bytes: &[u8], parent: Ref, label: &str) -> Vec<Ref> {
-        let Ok(mut tmp) = Self::decode(bytes) else {
-            return Vec::new();
-        };
+    /// Inserts a pre-decoded model DOM under `parent`; returns the new top-level refs.
+    pub fn try_paste_dom(&mut self, mut tmp: WeakDom, parent: Ref, label: &str) -> Vec<Ref> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SHARE_PROPS").is_some())
+            && tmp.descendants().count() >= 10_000
+        {
+            tmp.share_properties();
+            crate::heap::trim();
+        }
         let parent = if self.exists(parent) {
             parent
         } else {
@@ -2075,6 +2279,18 @@ impl Document {
         self.renew_script_guids(&roots);
         self.push(label, changes, None);
         roots
+    }
+
+    /// Decodes and inserts clipboard or model bytes under `parent`; returns the
+    /// new top-level refs or the decode error.
+    pub fn try_paste(&mut self, bytes: &[u8], parent: Ref, label: &str) -> Result<Vec<Ref>, String> {
+        let tmp = Self::decode(bytes)?;
+        Ok(self.try_paste_dom(tmp, parent, label))
+    }
+
+    /// Inserts clipboard bytes under `parent`; returns the new top-level refs.
+    pub fn paste(&mut self, bytes: &[u8], parent: Ref, label: &str) -> Vec<Ref> {
+        self.try_paste(bytes, parent, label).unwrap_or_default()
     }
 
     /// Inserts several groups of model bytes, each under its own parent,
@@ -2376,6 +2592,25 @@ mod tests {
         assert!(matches!(doc.marks_for(Reader::Query), Marks::Some(m) if m == [changed]));
         doc.mark_all();
         assert!(matches!(doc.marks_for(Reader::Query), Marks::All));
+    }
+
+    #[test]
+    fn visit_marks_for_matches_marks_for() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let mut seen = Vec::new();
+        // First call returns false (Marks::All).
+        assert!(!doc.visit_marks_for(Reader::ClientPhysics, |m| seen.push(m.clone())));
+        assert!(seen.is_empty());
+        doc.mark_prop(root, ustr("CFrame"));
+        doc.mark_tree(root);
+        assert!(doc.visit_marks_for(Reader::ClientPhysics, |m| seen.push(m.clone())));
+        assert_eq!(seen, vec![Mark::Prop(root, ustr("CFrame")), Mark::Tree(root)]);
+        seen.clear();
+        assert!(doc.visit_marks_for(Reader::ClientPhysics, |m| seen.push(m.clone())));
+        assert!(seen.is_empty());
+        doc.mark_all();
+        assert!(!doc.visit_marks_for(Reader::ClientPhysics, |m| seen.push(m.clone())));
     }
 
     #[test]
@@ -2934,7 +3169,9 @@ pub fn content_twin(name: &str) -> Option<&'static str> {
         "TextureID" | "TextureId" | "Texture" => "TextureContent",
         "ShirtTemplate" => "ShirtTemplateContent",
         "PantsTemplate" => "PantsTemplateContent",
-        "Graphic" => "GraphicContent",
+        // ShirtGraphic has no GraphicContent: its twin is TextureContent
+        // (api-dump.json: Graphic ContentId, TextureContent Content).
+        "Graphic" => "TextureContent",
         "Image" => "ImageContent",
         "ColorMap" => "ColorMapContent",
         "NormalMap" => "NormalMapContent",
@@ -3357,6 +3594,145 @@ mod studio_defaults_tests {
         );
         assert_eq!(d.prop(enabled_weld, "Enabled"), Some(Variant::Bool(true)));
     }
+
+    #[test]
+    fn a_shirt_graphic_sent_as_texture_content_reads_as_its_graphic() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let g = d.dom.insert(
+            root,
+            InstanceBuilder::new("ShirtGraphic").with_property(
+                "TextureContent",
+                rbx_dom_weak::types::Content::from_uri("rbxassetid://1523514".to_string()),
+            ),
+        );
+        assert_eq!(
+            d.prop(g, "Graphic"),
+            Some(Variant::ContentId(rbx_dom_weak::types::ContentId::from("rbxassetid://1523514".to_string())))
+        );
+        assert_eq!(content_legacy_names("TextureContent"), vec!["TextureID", "TextureId", "Texture", "Graphic"]);
+    }
+
+    #[test]
+    fn decode_handles_bom_and_xml_declaration() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("KeyframeSequence").with_name("WalkAnim"));
+        let tops: Vec<Ref> = dom.root().children().to_vec();
+        let mut xml = Vec::new();
+        rbx_xml::to_writer_default(&mut xml, &dom, &tops).unwrap();
+
+        let mut with_bom_and_decl = Vec::new();
+        with_bom_and_decl.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+        with_bom_and_decl.extend_from_slice(b"  \r\n<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+        with_bom_and_decl.extend_from_slice(&xml);
+
+        let decoded = Document::decode(&with_bom_and_decl).expect("BOM + <?xml model must decode");
+        let child = decoded.root().children().first().copied().expect("decoded model must have child");
+        let inst = decoded.get_by_ref(child).unwrap();
+        assert_eq!(inst.class, "KeyframeSequence");
+        assert_eq!(inst.name, "WalkAnim");
+    }
+
+    #[test]
+    fn decode_strips_binary_hash_and_sign_chunks() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        dom.insert(root, InstanceBuilder::new("KeyframeSequence").with_name("SignedAnim"));
+        let tops: Vec<Ref> = dom.root().children().to_vec();
+        let mut bin = Vec::new();
+        rbx_binary::to_writer(&mut bin, &dom, &tops).unwrap();
+
+        let end_pos = bin.len() - (16 + 9); // END\0 header (16) + "</roblox>" (9)
+        let mut signed = Vec::with_capacity(bin.len() + 64);
+        signed.extend_from_slice(&bin[..end_pos]);
+        for (tag, payload) in [(b"HASH", b"fake-hash-chunk".as_slice()), (b"SIGN", b"fake-sign-chunk".as_slice())] {
+            signed.extend_from_slice(tag);
+            signed.extend_from_slice(&0u32.to_le_bytes());
+            signed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            signed.extend_from_slice(&0u32.to_le_bytes());
+            signed.extend_from_slice(payload);
+        }
+        signed.extend_from_slice(&bin[end_pos..]);
+
+        let decoded = Document::decode(&signed).expect("binary .rbxm with HASH/SIGN chunks must decode");
+        let child = decoded.root().children().first().copied().expect("decoded model must have child");
+        let inst = decoded.get_by_ref(child).unwrap();
+        assert_eq!(inst.class, "KeyframeSequence");
+        assert_eq!(inst.name, "SignedAnim");
+    }
+
+    #[test]
+    fn try_paste_reports_decode_errors_and_inserts_valid_models() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        assert!(doc.try_paste(b"not a valid roblox model", ws, "Insert").is_err());
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ks = dom.insert(root, InstanceBuilder::new("KeyframeSequence").with_name("Idle"));
+        dom.insert(ks, InstanceBuilder::new("Keyframe").with_name("KF0"));
+        let tops: Vec<Ref> = dom.root().children().to_vec();
+        let mut bin = Vec::new();
+        rbx_binary::to_writer(&mut bin, &dom, &tops).unwrap();
+
+        let inserted = doc.try_paste(&bin, ws, "Insert").expect("valid binary model must paste");
+        assert_eq!(inserted.len(), 1);
+        let inst = doc.dom.get_by_ref(inserted[0]).unwrap();
+        assert_eq!(inst.class, "KeyframeSequence");
+        assert_eq!(inst.name, "Idle");
+        assert_eq!(inst.children().len(), 1);
+    }
+}
+
+/// Strips Roblox `HASH` and `SIGN` chunks from a binary `.rbxm`/`.rbxl` buffer
+/// (which `rbx_binary` does not parse), borrowing without copying when absent.
+fn strip_binary_signature_chunks(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.starts_with(b"<roblox!") || bytes.len() < 32 {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut pos = 32;
+    let mut has_extra = false;
+    while pos + 16 <= bytes.len() {
+        let name = &bytes[pos..pos + 4];
+        let compressed = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let payload_len = if compressed == 0 { len } else { compressed };
+        let Some(next) = pos.checked_add(16).and_then(|p| p.checked_add(payload_len)) else {
+            return std::borrow::Cow::Borrowed(bytes);
+        };
+        if next > bytes.len() {
+            return std::borrow::Cow::Borrowed(bytes);
+        }
+        if name == b"HASH" || name == b"SIGN" {
+            has_extra = true;
+        }
+        pos = next;
+        if name == b"END\0" {
+            break;
+        }
+    }
+    if !has_extra {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..32]);
+    let mut pos = 32;
+    while pos + 16 <= bytes.len() {
+        let name = &bytes[pos..pos + 4];
+        let compressed = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let payload_len = if compressed == 0 { len } else { compressed };
+        let next = pos + 16 + payload_len;
+        if name != b"HASH" && name != b"SIGN" {
+            out.extend_from_slice(&bytes[pos..next]);
+        }
+        pos = next;
+        if name == b"END\0" {
+            break;
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// A new ScriptGuid in Studio's form (`{8-4-4-4-12}` upper-case hex, v4).
@@ -3367,7 +3743,7 @@ pub fn new_script_guid() -> String {
     let mut word = || {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-        h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        h.write_u128(crate::time::SystemTime::now().duration_since(crate::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         h.finish()
     };
     let mut b = [0u8; 16];

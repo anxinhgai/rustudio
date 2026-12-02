@@ -79,6 +79,10 @@ pub struct DragIn {
     pub face: Option<(Ref, Ref, Option<Variant>)>,
     /// The pointer where the dragger last placed it.
     pub at: Option<[f32; 2]>,
+    /// Most recent drop target over the 3D view (used if the user releases
+    /// before the async download finishes so the asset lands at the release
+    /// point rather than the edge where the cursor first entered the view).
+    pub last_target: Option<Target>,
 }
 
 /// What the worker made ready.

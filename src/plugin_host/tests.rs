@@ -194,6 +194,59 @@ fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
 }
 
 #[test]
+fn nested_model_entry_script_receives_plugin_global_and_creates_toolbar() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    let container = dom.insert(root, InstanceBuilder::new("Folder").with_name("SyncServer"));
+    let modules = dom.insert(container, InstanceBuilder::new("Folder").with_name("modules"));
+    dom.insert(
+        modules,
+        InstanceBuilder::new("ModuleScript")
+            .with_name("buttons")
+            .with_property("Source", "return {}".to_string()),
+    );
+    dom.insert(
+        container,
+        InstanceBuilder::new("Script")
+            .with_name("main")
+            .with_property(
+                "Source",
+                r#"
+                    assert(typeof(plugin) == "Instance", "nested entry Script did not receive plugin")
+                    local button = plugin:CreateToolbar("Sync To serverStorage"):CreateButton("COPY", "", "")
+                    button.Click:Connect(function() print("nested local clicked") end)
+                "#
+                .to_string(),
+            ),
+    );
+    let id = host
+        .load(PluginSource::Tree {
+            name: "user_SyncStorage.rbxmx".into(),
+            asset_id: None,
+            dom: Arc::new(dom),
+        })
+        .unwrap();
+    frames(&mut host, &mut doc, 2);
+
+    let model = host.ui_model_for_edit(&doc);
+    let button = model
+        .groups
+        .iter()
+        .find(|g| g.plugin == id && g.name == "Sync To serverStorage")
+        .and_then(|g| g.buttons.first())
+        .expect("a Script below a model Folder must expose its plugin toolbar");
+    assert_eq!(button.id, "COPY");
+    assert!(host.loaded().iter().find(|p| p.id == id).is_some_and(|p| p.errors.is_empty()));
+
+    host.trigger(Trigger::Fire(button.r, "Click"));
+    frames(&mut host, &mut doc, 1);
+    assert!(has(&lines(&mut host), "nested local clicked"));
+}
+
+#[test]
 fn errors_are_attributed_and_reported() {
     temp_data();
     let mut doc = Document::new_place();
@@ -407,6 +460,65 @@ fn activation_is_one_plugin_at_a_time() {
     assert!(has(&out, "act2 true false"), "{out:#?}");
     assert!(has(&out, "act2 off false"), "{out:#?}");
     assert!(h.active_plugin().is_none());
+}
+
+#[test]
+fn local_toolbar_rebinds_to_the_new_edit_vm() {
+    temp_data();
+    let mut host = PluginHost::default();
+    let mut first = Document::new_place();
+    let local = host
+        .load(source(
+            "LocalToolbar",
+            r#"
+                local button = plugin:CreateToolbar("Local tools"):CreateButton("COPY", "", "")
+                button.Click:Connect(function() print("local clicked") end)
+            "#,
+        ))
+        .unwrap();
+    frames(&mut host, &mut first, 1);
+    let first_model = host.ui_model_for_edit(&first);
+    let old_button = first_model
+        .groups
+        .iter()
+        .find(|g| g.plugin == local)
+        .and_then(|g| g.buttons.first())
+        .map(|b| b.r)
+        .expect("the local toolbar must be visible in the first VM");
+
+    let mut next = Document::new_place();
+    assert!(host.ui_model_for_edit(&next).groups.is_empty());
+    frames(&mut host, &mut next, 2);
+    let next_model = host.ui_model_for_edit(&next);
+    let button = next_model
+        .groups
+        .iter()
+        .find(|g| g.plugin == local)
+        .and_then(|g| g.buttons.first())
+        .expect("the local toolbar must be visible after the VM is recreated");
+    assert_eq!(button.id, "COPY");
+    assert_ne!(button.r, old_button);
+
+    host.trigger(Trigger::Fire(button.r, "Click"));
+    frames(&mut host, &mut next, 1);
+    assert!(has(&lines(&mut host), "local clicked"));
+}
+
+#[test]
+fn plugin_debug_service_is_available_to_plugin_identity() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    host.load(source(
+        "PluginDebugger",
+        r#"
+            local service = game:GetService("PluginDebugService")
+            print("plugin debug service", service.ClassName, service.Parent == game, game.PluginDebugService == service)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut host, &mut doc, 1);
+    assert!(has(&lines(&mut host), "plugin debug service PluginDebugService true true"));
 }
 
 #[test]
@@ -1859,15 +1971,15 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
     // 2) WindControl: open (mounts CoreGui ScreenGui overlay!), verify GlobalWind HUD & unmount cleanly.
     let wind_btn = btn_of("rustudio_WindControl");
     let core_gui = doc.find_child(doc.dom.root_ref(), "CoreGui").expect("CoreGui");
-    assert!(doc.find_named(core_gui, "RusTudioWindControlGui").is_none());
+    assert!(doc.find_named(core_gui, "RustudioWindControlGui").is_none());
     host.trigger(super::Trigger::Fire(wind_btn, "Click"));
     frames(&mut host, &mut doc, 4);
-    let wind_gui = doc.find_named(core_gui, "RusTudioWindControlGui").expect("CoreGui WindControl HUD");
+    let wind_gui = doc.find_named(core_gui, "RustudioWindControlGui").expect("CoreGui WindControl HUD");
     let val_disp = doc.find_named(wind_gui, "ValueDisplay").expect("ValueDisplay");
     assert_eq!(doc.prop(val_disp, "Text"), Some(Variant::String("0.0 sps".into())));
     host.trigger(super::Trigger::Fire(wind_btn, "Click"));
     frames(&mut host, &mut doc, 2);
-    assert!(doc.find_named(core_gui, "RusTudioWindControlGui").is_none());
+    assert!(doc.find_named(core_gui, "RustudioWindControlGui").is_none());
 
     // 3) CollisionGroups: open, click Default row -> verify Default checkbox renders & toggles cleanly!
     let cg_btn = btn_of("rustudio_CollisionGroups");
@@ -2134,13 +2246,13 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
     let cg = doc.find_child(doc.dom.root_ref(), "CoreGui").expect("CoreGui");
     host.trigger(super::Trigger::Fire(fv_btn, "Click"));
     frames(&mut host, &mut doc, 4);
-    let fv_hud = doc.find_named(cg, "RusTudioForceVisualization").expect("ForceVisualization CoreGui HUD");
+    let fv_hud = doc.find_named(cg, "RustudioForceVisualization").expect("ForceVisualization CoreGui HUD");
     let net_btn = doc.find_named(fv_hud, "Toggle_DrawTotalNetForce").expect("Toggle_DrawTotalNetForce");
     host.trigger(super::Trigger::Fire(net_btn, "Activated"));
     frames(&mut host, &mut doc, 2);
     host.trigger(super::Trigger::Fire(fv_btn, "Click"));
     frames(&mut host, &mut doc, 2);
-    assert!(doc.find_named(cg, "RusTudioForceVisualization").is_none(), "ForceVisualization HUD should unmount cleanly");
+    assert!(doc.find_named(cg, "RustudioForceVisualization").is_none(), "ForceVisualization HUD should unmount cleanly");
 
     // Verify every bundled Vide plugin's placement matches STUDIO-PANELS.md.
     use crate::panels::{placement, Spot};
@@ -2215,4 +2327,94 @@ fn bundled_vide_suite_plugins_load_act_and_unmount_cleanly() {
         assert!(info.running, "{name} should be running after replace_builtins");
         assert!(info.errors.is_empty(), "{name} had errors after replace_builtins: {:?}", info.errors);
     }
+}
+
+#[test]
+fn decal_content_alias_allows_local_plugin_toolbar_registration() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let id = host
+        .load(source(
+            "DecalToolbarRegression",
+            r#"
+        local toolbar = plugin:CreateToolbar("Decal regression")
+        local decal = Instance.new("Decal")
+        local uri = "rbxassetid://123456789"
+        decal.TextureContent = Content.fromUri(uri)
+        assert(typeof(decal.ColorMapContent) == "Content")
+        assert(decal.ColorMapContent.Uri == uri)
+        decal.ColorMapContent = Content.fromUri("rbxassetid://987654321")
+        assert(decal.TextureContent.Uri == "rbxassetid://987654321")
+        decal.Texture = uri
+        assert(decal.ColorMapContent.Uri == uri)
+        decal:Destroy()
+        for _, name in ipairs({"COPY", "SET", "SYNC"}) do
+            local b = toolbar:CreateButton(name, "", "")
+            b.Enabled = false
+            b.ClickableWhenViewportHidden = false
+        end
+    "#,
+        ))
+        .unwrap();
+    frames(&mut host, &mut doc, 2);
+    let model = host.ui_model_for_edit(&doc);
+    let group = model
+        .groups
+        .iter()
+        .find(|g| g.plugin == id && g.name == "Decal regression")
+        .expect("local toolbar must be registered");
+    assert_eq!(group.buttons.len(), 3, "all buttons must reach the ribbon model");
+    assert!(host.loaded().iter().find(|p| p.id == id).is_some_and(|p| p.errors.is_empty()));
+}
+
+#[test]
+fn local_signed_rbxm_plugin_strips_hash_sign_and_loads_toolbar() {
+    temp_data();
+    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let root = dom.root_ref();
+    dom.insert(
+        root,
+        InstanceBuilder::new("Script")
+            .with_name("Main")
+            .with_property(
+                "Source",
+                r#"plugin:CreateToolbar("SignedLocal"):CreateButton("OPEN", "", "")"#.to_string(),
+            ),
+    );
+    let tops: Vec<Ref> = dom.root().children().to_vec();
+    let mut bin = Vec::new();
+    rbx_binary::to_writer(&mut bin, &dom, &tops).unwrap();
+    // Splice synthetic HASH and SIGN chunks before END\0.
+    let end_pos = bin.len() - (16 + 9);
+    let mut signed = Vec::with_capacity(bin.len() + 64);
+    signed.extend_from_slice(&bin[..end_pos]);
+    for (tag, payload) in [(b"HASH", b"fake-hash".as_slice()), (b"SIGN", b"fake-sig".as_slice())] {
+        signed.extend_from_slice(tag);
+        signed.extend_from_slice(&0u32.to_le_bytes());
+        signed.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        signed.extend_from_slice(&0u32.to_le_bytes());
+        signed.extend_from_slice(payload);
+    }
+    signed.extend_from_slice(&bin[end_pos..]);
+
+    let dir = std::env::temp_dir().join(format!("rustudio-signed-plugin-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("SignedPlugin.rbxm");
+    std::fs::write(&path, &signed).unwrap();
+
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let id = host.load(PluginSource::File(path.clone())).unwrap();
+    frames(&mut host, &mut doc, 2);
+
+    let model = host.ui_model_for_edit(&doc);
+    let group = model
+        .groups
+        .iter()
+        .find(|g| g.plugin == id && g.name == "SignedLocal")
+        .expect("signed local .rbxm plugin toolbar must appear");
+    assert_eq!(group.buttons.len(), 1);
+    assert_eq!(group.buttons[0].id, "OPEN");
+    let _ = std::fs::remove_dir_all(&dir);
 }

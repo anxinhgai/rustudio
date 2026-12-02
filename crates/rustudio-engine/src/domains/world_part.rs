@@ -79,7 +79,7 @@ pub struct Graph {
 }
 
 fn rigid_joint(class: &str) -> bool {
-    class == "WeldConstraint"
+    matches!(class, "WeldConstraint" | "RigidConstraint")
         || doc::is_a(class, "JointInstance")
             && !matches!(class, "Rotate" | "RotateP" | "RotateV" | "VelocityMotor")
 }
@@ -88,11 +88,13 @@ fn anchored(d: &Document, r: Ref) -> bool {
     boolp(d, r, "Anchored", false) || d.class_of(r).is_some_and(|c| c == "Terrain")
 }
 
-/// 0 other, 1 part, 2 joint, 3 constraint.
+/// 0 other, 1 part, 2 Part0/Part1 joint, 3 Attachment0/Attachment1 constraint.
 fn kind_of(class: &str) -> u8 {
     if doc::is_a(class, "BasePart") {
         1
-    } else if rigid_joint(class) || doc::is_a(class, "JointInstance") {
+    } else if class == "WeldConstraint"
+        || (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
+    {
         2
     } else if doc::is_a(class, "Constraint") && class != "NoCollisionConstraint" {
         3
@@ -112,7 +114,7 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
                 rec.atts.push(a);
             }
         }
-        let pp = |k: &str| refp(d, r, k).and_then(|a| d.dom.get_by_ref(a)).map(|a| a.parent());
+        let pp = |k: &str| refp(d, r, k).and_then(|a| rustudio_core::body::attachment_part(d, a));
         (pp("Attachment0"), pp("Attachment1"))
     };
     for p in [pair.0, pair.1].into_iter().flatten() {
@@ -122,13 +124,14 @@ fn joint_rec(d: &Document, ws: Ref, r: Ref, kind: u8, class: &str) -> JointRec {
     }
     if let (Some(a), Some(b)) = pair {
         // A kinematic AnimationConstraint (the avatar joint upgrade's rig
-        // joint) holds its parts rigidly, like a Motor6D: Studio reports
-        // one 14.2551 assembly rooted at the HumanoidRootPart.
+        // joint) holds its parts rigidly, like a Motor6D; non-kinematic
+        // AnimationConstraints (Studio's default IsKinematic=false) are soft
+        // spring constraints between separate assemblies.
         let kinematic_ac = class == "AnimationConstraint"
-            && boolp(d, r, "IsKinematic", true);
+            && boolp(d, r, "IsKinematic", false);
         if a != b
             && (rigid_joint(class) || kinematic_ac)
-            && boolp(d, r, "Enabled", true)
+            && rustudio_core::body::joint_enabled(d, r)
             && is_part(d, a)
             && is_part(d, b)
             && d.is_ancestor(ws, a)
@@ -315,13 +318,12 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     if let Some(a) = members.iter().find(|r| anchored(d, **r)) {
         return (*a, true);
     }
+    // Studio Section 4 oracle: Anchored > non-Massless > RootPriority > bounding volume.
     let key = |r: Ref| {
         let s = v3p(d, r, "Size").unwrap_or(Vec3::ONE);
-        let hrp = d.dom.get_by_ref(r).is_some_and(|i| i.name == "HumanoidRootPart");
         (
             !boolp(d, r, "Massless", false),
             rustudio_render::scene::f32_of(d.prop(r, "RootPriority")).unwrap_or(0.0) as i32,
-            hrp,
             s.x * s.y * s.z,
             s.max_element(),
         )
@@ -330,9 +332,9 @@ fn pick_root(d: &Document, members: &[Ref]) -> (Ref, bool) {
     let mut bk = key(best);
     for r in &members[1..] {
         let k = key(*r);
-        let better = (k.0, k.1, k.2) > (bk.0, bk.1, bk.2)
-            || (k.0, k.1, k.2) == (bk.0, bk.1, bk.2)
-                && (k.3 > bk.3 + 1e-6 || (k.3 - bk.3).abs() <= 1e-6 && k.4 > bk.4);
+        let better = (k.0, k.1) > (bk.0, bk.1)
+            || (k.0, k.1) == (bk.0, bk.1)
+                && (k.2 > bk.2 + 1e-6 || (k.2 - bk.2).abs() <= 1e-6 && k.3 > bk.3);
         if better {
             best = *r;
             bk = k;
@@ -350,7 +352,17 @@ thread_local! {
 fn structural_prop(name: &str) -> bool {
     matches!(
         name,
-        "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled" | "Anchored" | "Massless" | "RootPriority" | "Parent"
+        "Part0"
+            | "Part1"
+            | "Attachment0"
+            | "Attachment1"
+            | "Enabled"
+            | "State"
+            | "IsKinematic"
+            | "Anchored"
+            | "Massless"
+            | "RootPriority"
+            | "Parent"
     )
 }
 
@@ -411,14 +423,15 @@ impl Graph {
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
         let mut dj: HashSet<Ref> = HashSet::new();
         let mut dp: HashSet<Ref> = HashSet::new();
+        let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
                 doc::Mark::Prop(r, name) => {
                     let n = name.as_str();
                     if structural_prop(n) {
                         self.touch(d, r, &mut dj, &mut dp);
-                    } else if matches!(n, "Size" | "Name") && self.in_multi(r) {
-                        // the root pick weighs these among joined parts
+                    } else if n == "Size" && self.in_multi(r) {
+                        // the root pick weighs bounding volume among joined parts
                         dp.insert(r);
                     }
                 }
@@ -430,10 +443,15 @@ impl Graph {
                 }
             }
         }
+        drop(touching);
         if dj.is_empty() && dp.is_empty() {
             return;
         }
         let _b = rustudio_core::bench::scope("joint_graph_update");
+        rustudio_core::bench::add("count: jg_marks", marks.len() as f64, 1);
+        rustudio_core::bench::add("count: jg_joints", dj.len() as f64, 1);
+        rustudio_core::bench::add("count: jg_parts", dp.len() as f64, 1);
+        let recs = rustudio_core::bench::scope("jg_recs");
         let ws = d.workspace();
         // Rigid edges that went away (assemblies may split: redone whole)
         // and edges new to the graph (assemblies only merge: `merge_in`).
@@ -468,23 +486,29 @@ impl Graph {
                 added.extend(new);
             }
         }
+        drop(recs);
+        let _r = rustudio_core::bench::scope("jg_regroup");
         if removed {
-            self.regroup(d, dp);
+            rustudio_core::bench::add("count: jg_removed", 1.0, 1);
+            self.regroup(d, dp, &dj);
         } else {
             self.merge_in(d, dp, &dj, &added);
         }
     }
 
     /// Redoes the assemblies of `dp`'s parts (and any its joints now reach).
-    fn regroup(&mut self, d: &Document, dp: HashSet<Ref>) {
+    fn regroup(&mut self, d: &Document, dp: HashSet<Ref>, dj: &HashSet<Ref>) {
         let mut todo: Vec<Ref> = Vec::new();
         let mut queued: HashSet<Ref> = HashSet::new();
-        for p in dp {
-            self.dissolve(p, &mut todo, &mut queued);
+        let mut was: HashMap<Ref, (usize, usize)> = HashMap::new();
+        let mut olds = 0;
+        for &p in &dp {
+            self.dissolve(p, &mut todo, &mut queued, &mut was, &mut olds);
             if queued.insert(p) {
                 todo.push(p);
             }
         }
+        let mut keys = MemberKeys::default();
         let mut done: HashSet<Ref> = HashSet::new();
         let mut i = 0;
         while i < todo.len() {
@@ -502,13 +526,16 @@ impl Graph {
                 let next: Vec<Ref> = self.rigid.get(&p).cloned().unwrap_or_default();
                 for q in next {
                     // (a part whose assembly wasn't marked joins this one now)
-                    self.dissolve(q, &mut todo, &mut queued);
+                    self.dissolve(q, &mut todo, &mut queued, &mut was, &mut olds);
                     if done.insert(q) {
                         comp.push(q);
                     }
                 }
             }
-            self.sort_members(d, &mut comp);
+            rustudio_core::bench::add("count: jg_regrouped", comp.len() as f64, 1);
+            let sorting = rustudio_core::bench::scope("jg_sort");
+            let comp = self.order_split(d, comp, &dp, dj, &was, &mut keys);
+            drop(sorting);
             let gi = match self.free.pop() {
                 Some(gi) => gi,
                 None => {
@@ -523,17 +550,90 @@ impl Graph {
             self.roots[gi] = pick_root(d, &comp);
             self.groups[gi] = comp;
         }
+        // (a part no assembly took back has no rigid joint left: no first one)
+        for p in queued {
+            if !self.group.contains_key(&p) {
+                self.best.remove(&p);
+            }
+        }
     }
 
-    /// Takes `p`'s assembly apart, queueing its parts to be grouped again.
-    fn dissolve(&mut self, p: Ref, todo: &mut Vec<Ref>, queued: &mut HashSet<Ref>) {
+    /// Orders a regrouped assembly's parts. A piece of one old assembly
+    /// (a welded map coming apart: a weld removed, a part destroyed) keeps
+    /// its parts' old order, since removing joints shifts the remaining
+    /// ones' places alike, and only the parts whose first joint changed
+    /// (all in `dp`) or that are new to it are keyed and slotted in, so a
+    /// map losing welds every frame isn't keyed and sorted whole for each.
+    /// Anything else (pieces of several assemblies, mostly new parts) is
+    /// sorted in full.
+    fn order_split(
+        &mut self,
+        d: &Document,
+        mut comp: Vec<Ref>,
+        dp: &HashSet<Ref>,
+        dj: &HashSet<Ref>,
+        was: &HashMap<Ref, (usize, usize)>,
+        keys: &mut MemberKeys,
+    ) -> Vec<Ref> {
+        let mut src: Option<usize> = None;
+        let mut kept: Vec<(usize, Ref)> = Vec::with_capacity(comp.len());
+        let mut fresh: Vec<Ref> = Vec::new();
+        for &p in &comp {
+            let old = was.get(&p).copied().filter(|_| {
+                self.best.contains_key(&p) && !(dp.contains(&p) && keys.updated(self, d, p, dj).1)
+            });
+            match old {
+                Some((gi, at)) if src.is_none_or(|s| s == gi) => {
+                    src = Some(gi);
+                    kept.push((at, p));
+                }
+                Some(_) => {
+                    self.sort_members(d, &mut comp);
+                    return comp;
+                }
+                None => fresh.push(p),
+            }
+        }
+        if fresh.len() * 8 > comp.len() {
+            self.sort_members(d, &mut comp);
+            return comp;
+        }
+        kept.sort_unstable_by_key(|(at, _)| *at);
+        let mut base: Vec<Ref> = kept.into_iter().map(|(_, p)| p).collect();
+        let mut keyed: Vec<(Option<(MemberKey, Ref)>, Ref)> =
+            fresh.into_iter().map(|p| (keys.cached(self, d, p, dj), p)).collect();
+        keyed.sort_by(|a, b| a.0.as_ref().map(|k| &k.0).cmp(&b.0.as_ref().map(|k| &k.0)));
+        for (k, p) in keyed {
+            let key = k.as_ref().map(|k| &k.0);
+            let at = base.partition_point(|m| keys.cached(self, d, *m, dj).as_ref().map(|k| &k.0) <= key);
+            base.insert(at, p);
+            match k {
+                Some((_, j)) => self.best.insert(p, j),
+                None => self.best.remove(&p),
+            };
+        }
+        base
+    }
+
+    /// Takes `p`'s assembly apart, queueing its parts to be grouped again;
+    /// `was` notes each part's old assembly (numbered in `olds`) and place.
+    fn dissolve(
+        &mut self,
+        p: Ref,
+        todo: &mut Vec<Ref>,
+        queued: &mut HashSet<Ref>,
+        was: &mut HashMap<Ref, (usize, usize)>,
+        olds: &mut usize,
+    ) {
         let Some(gi) = self.group.remove(&p) else { return };
         let members = std::mem::take(&mut self.groups[gi]);
         self.roots[gi] = (Ref::none(), false);
         self.free.push(gi);
-        for m in members {
+        let id = *olds;
+        *olds += 1;
+        for (at, m) in members.into_iter().enumerate() {
             self.group.remove(&m);
-            self.best.remove(&m);
+            was.insert(m, (id, at));
             if queued.insert(m) {
                 todo.push(m);
             }
@@ -639,6 +739,7 @@ impl Graph {
             for p in inserts {
                 keyed.push((keys.cached(self, d, p, dj), p));
             }
+            rustudio_core::bench::add("count: jg_regrouped", keyed.len() as f64, 1);
             let members = if keyed.len() * 8 > base.len() {
                 // (much of it new: one sort)
                 base.extend(keyed.into_iter().map(|(_, p)| p));
@@ -738,7 +839,7 @@ impl Graph {
 }
 
 fn joint_class(class: &str) -> bool {
-    doc::is_a(class, "JointInstance")
+    (doc::is_a(class, "JointInstance") && class != "VelocityMotor")
         || class == "WeldConstraint"
         || (doc::is_a(class, "Constraint") && class != "NoCollisionConstraint")
 }
@@ -813,6 +914,9 @@ impl Graph {
     }
     pub fn joints_of(&self, r: Ref) -> Vec<Ref> {
         self.joints.get(&r).cloned().unwrap_or_default()
+    }
+    pub fn has_joints(&self, r: Ref) -> bool {
+        self.joints.contains_key(&r)
     }
 
     /// The other parts a script's CFrame write on `r` carries along: `r`'s
@@ -893,9 +997,28 @@ fn joint_pose_moves(
         if posed.contains(&a) || posed.contains(&b) || anchored(d, a) && anchored(d, b) {
             continue;
         }
-        if let Some(seeds) = arrived.and_then(|t| arrival_seeds(d, g, edits, t, a)) {
-            pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
+        if let Some(t) = arrived {
+            if let Some(seeds) = arrival_seeds(d, g, edits, t, a) {
+                pose_walk(d, g, edits, seeds, arrived, &mut posed, &mut writes);
+            } else if !g.grounded(d, a) {
+                // Replication already delivers server-posed CFrames for every
+                // part; grounded (anchored) assemblies don't move locally on
+                // the client, so avoid walking and re-sorting huge welded maps
+                // when an arriving part is anchored or has multiple boundaries.
+                let roots = vec![g.root(d, a)];
+                pose_walk(d, g, edits, roots, None, &mut posed, &mut writes);
+            }
             continue;
+        }
+        // The sender already posed what it replicated: when the arriving
+        // side's CFrame is where its joint puts it, no part has to move.
+        // Several boundaries used to force a root walk over the whole
+        // assembly for every streamed piece (a welded map loaded
+        // quadratically), though the common case is exactly this no-op.
+        if let Some(t) = arrived {
+            if arrival_pose_matches(d, g, *joint, &edits[joint], t) {
+                continue;
+            }
         }
         let members = g.assembly(a);
         let mut roots: Vec<_> = members.iter().copied().filter(|p| anchored(d, *p)).collect();
@@ -911,8 +1034,9 @@ fn joint_pose_moves(
 }
 
 /// A single existing boundary part can carry the new parts using its
-/// client pose. Multiple boundaries or a new root need the ordinary root
-/// walk to preserve precedence when their joint offsets disagree.
+/// client pose. Several boundaries mean a piece welded into the map on
+/// more than one side; the sender posed it, so no seed (and no walk). A
+/// new root still needs the ordinary root walk.
 fn arrival_seeds(
     d: &Document,
     g: &Graph,
@@ -942,13 +1066,67 @@ fn arrival_seeds(
         for &neighbor in g.rigid.get(&part).into_iter().flatten() {
             if !arrived.contains(&neighbor) {
                 if boundary.is_some_and(|previous| previous != neighbor) {
-                    return None;
+                    // Welded into the map on several sides: a streamed
+                    // piece. Every side was posed by the sender, so the
+                    // replicated CFrames are the answer; walking the whole
+                    // assembly per piece was quadratic (a 4,500-part
+                    // welded place walked 8M parts in one Play frame).
+                    // The character case (a hand's accessory) has one
+                    // boundary.
+                    return Some(Vec::new());
                 }
                 boundary = Some(neighbor);
             }
         }
     }
     boundary.map(|part| vec![part])
+}
+
+/// Whether a replicated joint's arriving side already sits where the joint
+/// puts it (the sender posed it): activating the joint would then move
+/// nothing, so the assembly walk can be skipped. Both sides old keep the
+/// ordinary root walk's precedence; both arrived need no old part.
+fn arrival_pose_matches(
+    d: &Document,
+    g: &Graph,
+    joint: Ref,
+    edit: &JointPoseEdit,
+    arrived: &HashSet<Ref>,
+) -> bool {
+    use rustudio_core::body::joint_frames;
+    let Some((p0, p1)) = g.recs.get(&joint).and_then(|rec| rec.edge) else { return false };
+    let (arrived0, arrived1) = (arrived.contains(&p0), arrived.contains(&p1));
+    if arrived0 == arrived1 {
+        return arrived0;
+    }
+    if !matches!(edit, JointPoseEdit::Activate) {
+        return false;
+    }
+    let (parent, child, forward) = if arrived0 { (p1, p0, false) } else { (p0, p1, true) };
+    let (Some(parent_frame), Some(child_frame), Some((_, _, c0, c1))) = (
+        xf(d, parent, "CFrame"),
+        xf(d, child, "CFrame"),
+        joint_frames(d, joint),
+    ) else {
+        return false;
+    };
+    let offset = cf_mul(&c0, &cf_inv(&c1));
+    let expected = if forward {
+        cf_mul(&parent_frame, &offset)
+    } else {
+        cf_mul(&parent_frame, &cf_inv(&offset))
+    };
+    pose_close(expected, child_frame)
+}
+
+/// A millimetre and a milliradian: server and client hold the same f32
+/// CFrames, so a posed joint reconstructs the child within rounding.
+fn pose_close(a: Xform, b: Xform) -> bool {
+    const EPS2: f32 = 1e-6;
+    if (a.pos - b.pos).length_squared() > EPS2 {
+        return false;
+    }
+    (0..3).all(|i| (a.rot.col(i) - b.rot.col(i)).length_squared() <= EPS2)
 }
 
 /// Breadth-first from `starts` (held where they are) along the rigid
@@ -1002,10 +1180,14 @@ fn pose_walk(
                     pos: a.rot.transpose() * (b.pos - a.pos),
                     rot: a.rot.transpose() * b.rot,
                 };
+                // Only Motor / Motor6D carry a stepped Transform / CurrentAngle between
+                // C0 and C1; rigid Weld / Snap / Glue joints always satisfy Part1 = Part0 * C0 * C1^-1.
+                let is_motor = d.class_of(*j).is_some_and(|c| matches!(c.as_str(), "Motor" | "Motor6D"));
                 let offset = match edit {
                     JointPoseEdit::Activate => cf_mul(&c0, &cf_inv(&c1)),
-                    JointPoseEdit::C0(old) => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
-                    JointPoseEdit::C1(old) => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+                    JointPoseEdit::C0(old) if is_motor => cf_mul(&cf_mul(&c0, &cf_inv(old)), &relative(a, b)),
+                    JointPoseEdit::C1(old) if is_motor => cf_mul(&relative(a, b), &cf_mul(old, &cf_inv(&c1))),
+                    JointPoseEdit::C0(_) | JointPoseEdit::C1(_) => cf_mul(&c0, &cf_inv(&c1)),
                 };
                 child_after = cf_mul(&after, &if forward { offset } else { cf_inv(&offset) });
             } else if before != after {
@@ -1031,8 +1213,39 @@ pub(crate) fn joint_property_moves(
     name: &str,
     old: Option<&Variant>,
 ) -> Vec<(Ref, Xform)> {
+    joint_property_moves_opts(d, r, name, old, None)
+}
+
+pub(crate) fn joint_property_moves_opts(
+    d: &Document,
+    r: Ref,
+    name: &str,
+    old: Option<&Variant>,
+    arrived_part: Option<Ref>,
+) -> Vec<(Ref, Xform)> {
     if !in_workspace(d, r) || name == "Anchored" && anchored(d, r) {
         return Vec::new();
+    }
+    // Fast-path before updating the joint graph: when a single joint property
+    // changes (e.g. pending replication refs resolving Part0/Part1 on static
+    // welded map geometry), skip `with_graph` whenever the joint cannot pose
+    // anything (disabled, incomplete, outside Workspace, or both parts Anchored).
+    if name != "Anchored" {
+        if !boolp(d, r, "Enabled", true) {
+            return Vec::new();
+        }
+        let (Some(a), Some(b)) = (refp(d, r, "Part0"), refp(d, r, "Part1")) else {
+            return Vec::new();
+        };
+        if a == b
+            || !is_part(d, a)
+            || !is_part(d, b)
+            || (anchored(d, a) && anchored(d, b))
+            || !in_workspace(d, a)
+            || !in_workspace(d, b)
+        {
+            return Vec::new();
+        }
     }
     with_graph(d, |g| {
         let edits = if name == "Anchored" {
@@ -1050,7 +1263,8 @@ pub(crate) fn joint_property_moves(
             };
             HashMap::from([(r, edit)])
         };
-        joint_pose_moves(d, g, &edits, None)
+        let arrived: Option<HashSet<Ref>> = arrived_part.map(|p| HashSet::from([p]));
+        joint_pose_moves(d, g, &edits, arrived.as_ref())
     })
 }
 
@@ -1064,10 +1278,50 @@ pub enum EnterPose {
     Replicated,
 }
 
+/// Whether a joint in Workspace needs an immediate pose walk on replication:
+/// false when either endpoint isn't in Workspace, both are anchored, or the
+/// endpoints already satisfy `Part0.CFrame * C0 * C1⁻¹ == Part1.CFrame`
+/// (`pose_close`). A map's welds streaming in after its parts, both of which
+/// were already there and posed by the sender, would otherwise walk the
+/// whole assembly (and force `Graph::sync`) on every arriving weld.
+fn replicated_joint_needs_pose(d: &Document, j: Ref) -> bool {
+    let Some((p0, p1, c0, c1)) = rustudio_core::body::joint_frames(d, j) else {
+        return false;
+    };
+    if p0 == p1 || !in_workspace(d, p0) || !in_workspace(d, p1) {
+        return false;
+    }
+    if anchored(d, p0) && anchored(d, p1) {
+        return false;
+    }
+    let (Some(xf0), Some(xf1)) = (xf(d, p0, "CFrame"), xf(d, p1, "CFrame")) else {
+        return false;
+    };
+    !pose_close(cf_mul(&cf_mul(&xf0, &c0), &cf_inv(&c1)), xf1)
+}
+
 pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -> Vec<(Ref, Xform)> {
-    if !tree.iter().any(|r| d.class_of(*r).is_some_and(|class| {
-        doc::is_a(&class, "BasePart") || poses_immediately(class.as_str())
-    })) {
+    let mut has_part = false;
+    let mut has_joint = false;
+    let mut has_unsatisfied_joint = false;
+    for &r in tree {
+        let Some(class) = d.class_of(r) else { continue };
+        if doc::is_a(&class, "BasePart") {
+            has_part = true;
+        } else if poses_immediately(class.as_str()) {
+            has_joint = true;
+            if how == EnterPose::Replicated && !has_unsatisfied_joint && replicated_joint_needs_pose(d, r) {
+                has_unsatisfied_joint = true;
+            }
+        }
+    }
+    if !has_part && !has_joint {
+        return Vec::new();
+    }
+    // Replicated joint-only arrivals (e.g. a map's Welds/Snaps streaming in
+    // after its Parts) whose endpoints are already at their welded CFrames
+    // cannot move anything; skip `with_graph` so the graph sync coalesces.
+    if how == EnterPose::Replicated && !has_part && !has_unsatisfied_joint {
         return Vec::new();
     }
     with_graph(d, |g| {
@@ -1080,10 +1334,15 @@ pub(crate) fn entering_joint_moves(d: &Document, tree: &[Ref], how: EnterPose) -
                 joints.extend(incident.iter().copied());
             }
         }
-        let edits = joints.into_iter()
+        let edits: HashMap<Ref, JointPoseEdit> = joints
+            .into_iter()
             .filter(|j| d.class_of(*j).is_some_and(|c| poses_immediately(c.as_str())))
+            .filter(|j| how != EnterPose::Replicated || replicated_joint_needs_pose(d, *j))
             .map(|j| (j, JointPoseEdit::Activate))
             .collect();
+        if edits.is_empty() {
+            return Vec::new();
+        }
         let arrived: Option<HashSet<Ref>> = (how == EnterPose::Replicated).then(|| tree.iter().copied().collect());
         joint_pose_moves(d, g, &edits, arrived.as_ref())
     })
@@ -1952,10 +2211,190 @@ fn parts_of(d: &Document, objs: &[Ref]) -> Vec<Ref> {
     set
 }
 
+/// Local `(u, v, n)` right-handed face basis for face index
+/// `0=+X, 1=+Y, 2=+Z, 3=-X, 4=-Y, 5=-Z` (matches Studio Section 2 `C0`/`C1` frames).
+fn face_local_basis(face: usize) -> (Vec3, Vec3, Vec3) {
+    match face {
+        0 => (Vec3::NEG_Z, Vec3::Y, Vec3::X),      // +X Right
+        1 => (Vec3::NEG_X, Vec3::Z, Vec3::Y),      // +Y Top
+        2 => (Vec3::X, Vec3::Y, Vec3::Z),          // +Z Back
+        3 => (Vec3::Z, Vec3::Y, Vec3::NEG_X),      // -X Left
+        4 => (Vec3::X, Vec3::Z, Vec3::NEG_Y),      // -Y Bottom
+        _ => (Vec3::NEG_X, Vec3::Y, Vec3::NEG_Z),  // -Z Front
+    }
+}
+
+/// Half-extents `(hu, hv, hn)` of box `size` along `(u, v, n)` of `face`.
+fn face_half_extents(size: Vec3, face: usize) -> (f32, f32, f32) {
+    let h = size * 0.5;
+    match face {
+        0 | 3 => (h.z, h.y, h.x),
+        1 | 4 => (h.x, h.z, h.y),
+        _ => (h.x, h.y, h.z),
+    }
+}
+
+/// Computes Studio's exact contact joint `(C0, C1, half_u, half_v)` for `Part0`
+/// (face `f0`) touching `Part1` (face `f1`).
+fn contact_joint_frames(
+    p0: &(Xform, Vec3),
+    f0: usize,
+    p1: &(Xform, Vec3),
+    f1: usize,
+) -> (Xform, Xform, f32, f32) {
+    let (u0_l, v0_l, n0_l) = face_local_basis(f0);
+    let (hu0, hv0, hn0) = face_half_extents(p0.1, f0);
+    let (u1_l, v1_l, n1_l) = face_local_basis(f1);
+    let (hu1, hv1, hn1) = face_half_extents(p1.1, f1);
+
+    let rot_w = p0.0.rot * Mat3::from_cols(u0_l, v0_l, n0_l);
+    let u_w = rot_w.x_axis;
+    let v_w = rot_w.y_axis;
+    let face0_center = p0.0.pos + (p0.0.rot * n0_l) * hn0;
+    let face1_center = p1.0.pos + (p1.0.rot * n1_l) * hn1;
+
+    let project_bounds = |center: Vec3, tu: Vec3, tv: Vec3, hu: f32, hv: f32| -> (f32, f32, f32, f32) {
+        let mut u_min = f32::INFINITY;
+        let mut u_max = f32::NEG_INFINITY;
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        for su in [-1.0f32, 1.0] {
+            for sv in [-1.0f32, 1.0] {
+                let pt = center + tu * (su * hu) + tv * (sv * hv) - face0_center;
+                let u = pt.dot(u_w);
+                let v = pt.dot(v_w);
+                u_min = u_min.min(u);
+                u_max = u_max.max(u);
+                v_min = v_min.min(v);
+                v_max = v_max.max(v);
+            }
+        }
+        (u_min, u_max, v_min, v_max)
+    };
+
+    let (u0_min, u0_max, v0_min, v0_max) =
+        project_bounds(face0_center, p0.0.rot * u0_l, p0.0.rot * v0_l, hu0, hv0);
+    let (u1_min, u1_max, v1_min, v1_max) =
+        project_bounds(face1_center, p1.0.rot * u1_l, p1.0.rot * v1_l, hu1, hv1);
+
+    let u_lo = u0_min.max(u1_min);
+    let u_hi = u0_max.min(u1_max);
+    let v_lo = v0_min.max(v1_min);
+    let v_hi = v0_max.min(v1_max);
+    let (center_u, half_u) = if u_hi >= u_lo {
+        ((u_lo + u_hi) * 0.5, (u_hi - u_lo) * 0.5)
+    } else {
+        (0.0, 0.0)
+    };
+    let (center_v, half_v) = if v_hi >= v_lo {
+        ((v_lo + v_hi) * 0.5, (v_hi - v_lo) * 0.5)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let joint_w = Xform {
+        pos: face0_center + u_w * center_u + v_w * center_v,
+        rot: rot_w,
+    };
+    let c0 = mul(&p0.0.inverse(), &joint_w).orthonormalized();
+    let c1 = mul(&p1.0.inverse(), &joint_w).orthonormalized();
+    (c0, c1, half_u, half_v)
+}
+
+/// Studio's exact 10×10 `SurfaceType` matrix for `MakeJoints` (82 created, 18 empty).
+/// Given target part `B` (`sb`) touching neighbor `A` (`sa`), returns
+/// `(joint_class, p0_is_a)`.
+fn surface_joint_spec(sb: u32, sa: u32) -> Option<(&'static str, bool)> {
+    let rotating = |s: u32| match s {
+        6 => Some("Rotate"),
+        7 => Some("RotateV"),
+        8 => Some("RotateP"),
+        _ => None,
+    };
+    if let Some(cls) = rotating(sb) {
+        return Some((cls, false));
+    }
+    if let Some(cls) = rotating(sa) {
+        return Some((cls, true));
+    }
+    if sb == 2 || sa == 2 {
+        return Some(("Weld", false));
+    }
+    if sb == 1 || sa == 1 {
+        return Some(("Glue", false));
+    }
+    if matches!((sb, sa), (3, 4) | (4, 3) | (3, 5) | (5, 3) | (4, 5) | (5, 4) | (5, 5)) {
+        return Some(("Snap", false));
+    }
+    None
+}
+
+/// `BasePart:MakeJoints()` / `Model:MakeJoints()`: creates surface joints for
+/// touching coplanar faces using Studio's exact 10×10 `SurfaceType` matrix.
+pub fn make_surface_joints(lua: &Lua, target: Ref) -> mlua::Result<()> {
+    let specs: Vec<(&'static str, Ref, Ref, Xform, Xform, f32, f32)> = {
+        let w = world(lua)?;
+        let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok(()) };
+        let targets: Vec<Ref> = parts_of(d, &[target])
+            .into_iter()
+            .filter(|r| d.is_ancestor(ws, *r) && d.class_of(*r).is_some_and(|c| c != "Terrain"))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let all_parts: Vec<Ref> = parts_of(d, &[ws])
+            .into_iter()
+            .filter(|r| d.class_of(*r).is_some_and(|c| c != "Terrain"))
+            .collect();
+        let mut seen: HashSet<(Ref, Ref)> = HashSet::new();
+        let mut out = Vec::new();
+        for &b in &targets {
+            let Some(ob) = part_obb(d, b) else { continue };
+            for &a in &all_parts {
+                if a == b || seen.contains(&(b, a)) || seen.contains(&(a, b)) {
+                    continue;
+                }
+                let Some(oa) = part_obb(d, a) else { continue };
+                let Some((fb, fa)) = touching_faces(&ob, &oa) else { continue };
+                let sb = rustudio_render::scene::enum_u32(d.prop(b, surface_prop(fb))).unwrap_or(0);
+                let sa = rustudio_render::scene::enum_u32(d.prop(a, surface_prop(fa))).unwrap_or(0);
+                let Some((cls, p0_is_a)) = surface_joint_spec(sb, sa) else { continue };
+                seen.insert((b, a));
+                let (p0, p1, c0, c1, hu, hv) = if p0_is_a {
+                    let (c0, c1, hu, hv) = contact_joint_frames(&oa, fa, &ob, fb);
+                    (a, b, c0, c1, hu, hv)
+                } else {
+                    let (c0, c1, hu, hv) = contact_joint_frames(&ob, fb, &oa, fa);
+                    (b, a, c0, c1, hu, hv)
+                };
+                out.push((cls, p0, p1, c0, c1, hu, hv));
+            }
+        }
+        out
+    };
+    for (cls, p0, p1, c0, c1, hu, hv) in specs {
+        let j = crate::runtime::ext::create_any(lua, cls)?;
+        store_prop(lua, j, "Part0", Variant::Ref(p0))?;
+        store_prop(lua, j, "Part1", Variant::Ref(p1))?;
+        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
+        store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
+        if cls == "Glue" {
+            let v3 = |x: f32, y: f32| Variant::Vector3(rbx_dom_weak::types::Vector3::new(x, y, 0.0));
+            store_prop(lua, j, "F0", v3(-hu, -hv))?;
+            store_prop(lua, j, "F1", v3(-hu, hv))?;
+            store_prop(lua, j, "F2", v3(hu, hv))?;
+            store_prop(lua, j, "F3", v3(hu, -hv))?;
+        }
+        set_parent(lua, j, p0)?;
+    }
+    Ok(())
+}
+
 /// Welds parts of `set` to the `others` whose faces they sit on (mode 0
 /// All: any touching faces; 1 Surface: a joinable surface on either side).
 fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Result<()> {
-    let pairs: Vec<(Ref, Ref)> = {
+    let pairs: Vec<(Ref, Ref, Xform, Xform)> = {
         let w = world(lua)?;
         let d = w.d();
         let mut v = Vec::new();
@@ -1969,25 +2408,19 @@ fn weld_touching(lua: &Lua, set: &[Ref], others: &[Ref], mode: u32) -> mlua::Res
                 if let Some((fa, fb)) = touching_faces(&oa, &ob) {
                     let st = |r: Ref, f: usize| rustudio_render::scene::enum_u32(d.prop(r, surface_prop(f))).unwrap_or(0);
                     if mode == 0 || JOINABLE.contains(&st(*a, fa)) || JOINABLE.contains(&st(*b, fb)) {
-                        v.push((*a, *b));
+                        let (c0, c1, _, _) = contact_joint_frames(&oa, fa, &ob, fb);
+                        v.push((*a, *b, c0, c1));
                     }
                 }
             }
         }
         v
     };
-    for (a, b) in pairs {
+    for (a, b, c0, c1) in pairs {
         let j = crate::runtime::ext::create_any(lua, "Weld")?;
-        let c1 = {
-            let w = world(lua)?;
-            let d = w.d();
-            let id = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
-            let xa = xf(d, a, "CFrame").unwrap_or(id);
-            let xb = xf(d, b, "CFrame").unwrap_or(id);
-            mul(&xb.inverse(), &xa)
-        };
         store_prop(lua, j, "Part0", Variant::Ref(a))?;
         store_prop(lua, j, "Part1", Variant::Ref(b))?;
+        store_prop(lua, j, "C0", Variant::CFrame(c0.to_cframe()))?;
         store_prop(lua, j, "C1", Variant::CFrame(c1.to_cframe()))?;
         set_parent(lua, j, a)?;
     }
@@ -2012,6 +2445,8 @@ pub fn join_between(lua: &Lua, inst: Ref, target: Option<Ref>) -> mlua::Result<(
 
 /// Workspace:JoinToOutsiders(objects, jointType): welds the given parts to
 /// parts outside them whose surfaces they sit on.
+/// Verified Studio Section 2 oracle: `None (2)` is a no-op; both `All (0)`
+/// and `Surface (1)` create `Weld` for all touching pairs.
 fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
     let objs: Vec<Ref> = match arg(args, 1) {
         Value::Table(t) => t.sequence_values::<Value>().flatten().filter_map(|v| opt_inst(&v)).collect(),
@@ -2035,7 +2470,7 @@ fn join_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
             .collect();
         (set, others)
     };
-    weld_touching(lua, &set, &others, mode)?;
+    weld_touching(lua, &set, &others, 0)?;
     none()
 }
 
@@ -2065,7 +2500,10 @@ fn unjoin_outsiders(lua: &Lua, args: &MultiValue) -> mlua::Result<MultiValue> {
                     if !rigid_joint(&c) {
                         continue;
                     }
-                    let (a, b) = (refp(d, j, "Part0"), refp(d, j, "Part1"));
+                    let (a, b) = match rustudio_core::body::joint_parts(d, j) {
+                        Some((a, b)) => (Some(a), Some(b)),
+                        None => (refp(d, j, "Part0"), refp(d, j, "Part1")),
+                    };
                     let inside = |x: Option<Ref>| x.is_some_and(|x| set.contains(&x));
                     if inside(a) != inside(b) && !v.contains(&j) {
                         v.push(j);
@@ -2106,7 +2544,10 @@ mod tests {
         assert_eq!(graph.assembly(b), vec![a, b, c]);
         assert_eq!(graph.root(&d, b), a);
         let edits = HashMap::from([(ab, JointPoseEdit::Activate)]);
-        assert!(arrival_seeds(&d, &graph, &edits, &HashSet::from([b]), b).is_none());
+        // Welded to two boundaries: a streamed piece joining the map, whose
+        // sender pose is used as is (no seed, no assembly walk).
+        let seeds = arrival_seeds(&d, &graph, &edits, &HashSet::from([b]), b);
+        assert!(seeds.is_some_and(|s| s.is_empty()));
         d.dom.transfer_within(ab, a);
         graph.update(&d, &[doc::Mark::Tree(ab)]);
         assert_eq!(graph.assembly(b), vec![c, b, a]);
@@ -2280,5 +2721,98 @@ mod tests {
             "#,
         )
         .unwrap();
+    }
+
+    /// A welded map coming apart piece by piece keeps each split assembly's
+    /// order instead of re-sorting it: after every removal the graph still
+    /// equals a full build, root and member order included.
+    #[test]
+    fn a_welded_map_coming_apart_matches_full_build() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local s = 777
+            local function rnd(n) s = (s * 1103515245 + 12345) % 2147483648 return s % n + 1 end
+            local map = Instance.new('Model') map.Name = 'Map'
+            local floors = {}
+            for f = 1, 3 do local m = Instance.new('Model') m.Name = 'Floor' .. f m.Parent = map table.insert(floors, m) end
+            local base = Instance.new('Part') base.Anchored = true base.Parent = map
+            local parts, welds = {}, {}
+            local function weld(a, b)
+                local w = Instance.new(if rnd(3) == 1 then 'Weld' else 'WeldConstraint')
+                w.Part0, w.Part1 = a, b
+                w.Parent = if rnd(2) == 1 then a else floors[rnd(#floors)]
+                table.insert(welds, w)
+            end
+            for i = 1, 160 do
+                local p = Instance.new('Part')
+                p.Size = Vector3.new(rnd(4), 1, 1)
+                p.Parent = floors[rnd(#floors)]
+                if i > 1 then weld(parts[i - 1], p) end
+                if i > 8 and rnd(3) == 1 then weld(parts[rnd(i - 1)], p) end
+                if rnd(10) == 1 then weld(base, p) end
+                table.insert(parts, p)
+            end
+            map.Parent = workspace
+            _G.step = function()
+                local k = rnd(10)
+                _G.last = k
+                if k <= 5 and #welds > 0 then
+                    table.remove(welds, rnd(#welds)):Destroy()
+                elseif k == 6 and #welds > 0 then
+                    local w = welds[rnd(#welds)] w.Enabled = not w.Enabled
+                elseif k == 7 and #parts > 0 then
+                    table.remove(parts, rnd(#parts)):Destroy()
+                elseif k == 8 and #welds > 0 then
+                    welds[rnd(#welds)].Parent = floors[rnd(#floors)]
+                elseif k == 9 and #parts > 1 then
+                    weld(parts[rnd(#parts)], parts[rnd(#parts)])
+                else
+                    local p = parts[rnd(#parts)] if p then p.Anchored = not p.Anchored end
+                end
+            end
+        "#).exec().unwrap();
+        let step: mlua::Function = rt.lua.globals().get("step").unwrap();
+        for i in 0..400 {
+            let _ = step.call::<()>(());
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            let diff = with_graph(d, |g| g.diff(&build(d)));
+            let last: i64 = rt.lua.globals().get("last").unwrap_or(0);
+            assert!(diff.is_empty(), "step {i} (kind {last}): {}", diff.join("\n"));
+        }
+    }
+
+    #[test]
+    fn weld_c0_edit_uses_exact_c0_c1_offset() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local a = Instance.new("Part")
+            a.Anchored = true
+            a.CFrame = CFrame.new(0, 10, 0)
+            a.Parent = workspace
+
+            local b = Instance.new("Part")
+            b.CFrame = CFrame.new(0, 8, 0)
+            b.Parent = workspace
+
+            local w = Instance.new("Weld")
+            w.Part0 = a
+            w.Part1 = b
+            w.C0 = CFrame.new(0, -1, 0)
+            w.Parent = a
+
+            -- Simulate stale/desynced Part1 CFrame before a C0 update.
+            b.CFrame = CFrame.new(0, 7, 0) * CFrame.Angles(0, math.rad(30), 0)
+            -- Updating Weld.C0 must snap Part1 cleanly to Part0 * C0 * C1^-1 with zero residual drift.
+            w.C0 = CFrame.new(0, -0.5, 0) * CFrame.Angles(0, math.rad(15), 0)
+            local rel = a.CFrame:ToObjectSpace(b.CFrame)
+            local _, yaw, _ = rel:ToEulerAnglesYXZ()
+            assert((rel.Position - Vector3.new(0, -0.5, 0)).Magnitude < 1e-4, "pos=" .. tostring(rel.Position))
+            assert(math.abs(math.deg(yaw) - 15) < 1e-3, "yaw=" .. tostring(math.deg(yaw)))
+        "#).exec().unwrap();
     }
 }

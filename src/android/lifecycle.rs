@@ -111,6 +111,11 @@ unsafe extern "C" fn on_low_memory(activity: *mut ndk_sys::ANativeActivity) {
     }
 }
 
+/// Whether a low-memory notice is pending, without consuming it.
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::SeqCst)
+}
+
 /// Whether the system sent a low-memory notice since the last call.
 pub fn take_low_memory() -> bool {
     LOW_MEMORY.swap(false, Ordering::SeqCst)

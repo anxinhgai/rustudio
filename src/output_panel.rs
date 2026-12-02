@@ -83,6 +83,47 @@ fn short_loc(loc: &str) -> String {
     }
 }
 
+/// Extracts the full script DataModel path and optional 1-based line number
+/// from a stored Output log line (for clickable jump-to-script).
+pub fn parse_script_location(l: &LogLine) -> Option<(String, Option<u32>)> {
+    let mut t = l.text.as_str();
+    if let Some(rest) = t.strip_prefix("[Server] ").or_else(|| t.strip_prefix("[Client] ")) {
+        t = rest;
+    }
+    if let Some(rest) = t.strip_prefix(STACK_MARK) {
+        t = rest;
+    }
+    if let Some((_, loc)) = t.rsplit_once("  —  ") {
+        let loc = loc.trim();
+        if let Some((path, num)) = loc.rsplit_once(':') {
+            if let Ok(line) = num.parse::<u32>() {
+                if !path.is_empty() {
+                    return Some((path.to_string(), Some(line)));
+                }
+            }
+        }
+        if !loc.is_empty() {
+            return Some((loc.to_string(), None));
+        }
+    }
+    if let Some((path, line)) = error_origin(t) {
+        return Some((path.to_string(), Some(line as u32)));
+    }
+    if let Some(rest) = t.strip_prefix("Script '") {
+        if let Some((path, tail)) = rest.split_once('\'') {
+            let line = tail
+                .split("Line ")
+                .nth(1)
+                .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse::<u32>().ok());
+            if !path.is_empty() {
+                return Some((path.to_string(), line));
+            }
+        }
+    }
+    None
+}
+
 pub fn parse(l: &LogLine) -> Shown<'_> {
     let mut t = l.text.as_str();
     let context = if let Some(rest) = t.strip_prefix("[Server] ") {
@@ -226,9 +267,14 @@ pub struct OutputState {
     pub show_context: bool,
     pub show_source: bool,
     pub wrap_text: bool,
+    /// On touch/mobile UI, enables drag-to-select text in the Output log
+    /// instead of drag-to-scroll.
+    pub touch_select: bool,
     pub sel: OutputSelection,
     rows: OutputRows,
     pub(crate) log_generation: u64,
+    /// Pending jump-to-script triggered by clicking an error/source line.
+    pub pending_open_script: Option<(String, Option<u32>)>,
 }
 
 #[derive(Default)]
@@ -278,6 +324,35 @@ impl OutputState {
         s.head = (0, 0);
         s.drag = None;
     }
+
+    pub fn has_selection(&self) -> bool {
+        self.sel.anchor != self.sel.head
+    }
+
+    pub fn selected_text(&self, log: &[LogLine]) -> Option<String> {
+        let (lo, hi) = if self.sel.anchor <= self.sel.head {
+            (self.sel.anchor, self.sel.head)
+        } else {
+            (self.sel.head, self.sel.anchor)
+        };
+        if lo == hi {
+            return None;
+        }
+        let mut out = String::new();
+        for &i in self.rows.shown.iter().filter(|&&i| i >= lo.0 && i <= hi.0) {
+            let Some(l) = log.get(i) else { continue };
+            let t = line_job(self, l, &parse(l)).text;
+            let n = t.chars().count();
+            let a = if i == lo.0 { lo.1.min(n) } else { 0 };
+            let b = if i == hi.0 { hi.1.min(n) } else { n };
+            if !out.is_empty() || i > lo.0 {
+                out.push('\n');
+            }
+            out.extend(t.chars().skip(a).take(b.saturating_sub(a)));
+        }
+        let text = out.trim_start_matches('\n').to_string();
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 impl Default for OutputState {
@@ -290,9 +365,11 @@ impl Default for OutputState {
             show_context: false,
             show_source: true,
             wrap_text: true,
+            touch_select: false,
             sel: OutputSelection::default(),
             rows: OutputRows::default(),
             log_generation: 0,
+            pending_open_script: None,
         }
     }
 }
@@ -413,6 +490,9 @@ impl Editor {
             });
         });
         self.hud.output_lines = log_view(ui, &mut self.output_view, &self.game.log);
+        if let Some((path, line)) = self.output_view.pending_open_script.take() {
+            self.open_script_named(&path, line);
+        }
         let _ = RichText::new("");
     }
 }
@@ -507,7 +587,14 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
         let view = ui.clip_rect();
         // Under the lines (they only sense hover), above nothing: the
         // scroll bar is added after and stays on top.
-        let resp = ui.interact(view, id, Sense::click_and_drag());
+        let mobile = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let drag_select = !mobile || st.touch_select;
+        let log_sense = if drag_select {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
+        let resp = ui.interact(view, id, log_sense);
         let first = tops.partition_point(|&t| t <= viewport.min.y).saturating_sub(1);
         let last = tops.partition_point(|&t| t < viewport.max.y).min(shown.len());
         // Each drawn message: log index, its height, its top, where its text starts,
@@ -562,16 +649,37 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
             let c = row.4.cursor_from_pos(p - row.3).index.0;
             Some((row.0, c))
         };
-        let (pressed, down, ptr, now, shift) = ui.input(|i| {
-            (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.time, i.modifiers.shift)
+        let (pressed, down, ptr, now, shift, cmd) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.interact_pos(),
+                i.time,
+                i.modifiers.shift,
+                i.modifiers.command || i.modifiers.ctrl,
+            )
         });
         let text_on = |line: usize| rows.iter().find(|r| r.0 == line).map(|r| r.4.text().to_string());
         let sel = &mut st.sel;
         let hit = ptr.and_then(|p| at(p).map(|c| (p, c)));
-        if let (true, Some((p, c))) = (pressed && resp.hovered(), hit) {
+        let in_view = resp.hovered() || (mobile && resp.contains_pointer());
+        let tap_tol = if mobile { 16.0 } else { 6.0 };
+        if resp.hovered() && cmd {
+            if let Some((_, c)) = hit {
+                if log.get(c.0).and_then(parse_script_location).is_some() {
+                    ui.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+        }
+        if let (true, Some((p, c))) = (pressed && in_view, hit) {
+            if cmd {
+                if let Some(loc) = log.get(c.0).and_then(parse_script_location) {
+                    st.pending_open_script = Some(loc);
+                }
+            }
             ui.memory_mut(|m| m.request_focus(id));
             let count = match sel.press {
-                Some((t, q, n)) if now - t < 0.4 && q.distance(p) < 6.0 => n % 3 + 1,
+                Some((t, q, n)) if now - t < 0.45 && q.distance(p) < tap_tol => n % 3 + 1,
                 _ => 1,
             };
             sel.press = Some((now, p, count));
@@ -584,9 +692,13 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
             };
             sel.anchor = a;
             sel.head = b;
-            sel.drag = Some((count, a, b));
-            if count == 1 && shift {
-                sel.drag = Some((1, a, a));
+            if drag_select {
+                sel.drag = Some((count, a, b));
+                if count == 1 && shift {
+                    sel.drag = Some((1, a, a));
+                }
+            } else {
+                sel.drag = None;
             }
         } else if let (true, Some((mode, a, b)), Some((p, c))) = (down, sel.drag, hit) {
             // Dragging: grow by chars, words or lines from the press.
@@ -695,7 +807,9 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     }
                     out.extend(t.chars().skip(a).take(b.saturating_sub(a)));
                 }
-                ui.ctx().copy_text(out.trim_start_matches('\n').to_string());
+                let copied = out.trim_start_matches('\n').to_string();
+                crate::android_bridge::clipboard_set(&copied);
+                ui.ctx().copy_text(copied);
             }
         }
     }
@@ -995,5 +1109,21 @@ mod tests {
         v.frame(vec![]);
         assert_eq!(v.st.rows.tops[1] - v.st.rows.tops[0], row_h);
         assert!(v.st.rows.width > 220.0);
+    }
+
+    #[test]
+    fn extracts_clickable_script_locations() {
+        let a = line(Level::Info, "[Server] hello  —  ServerScriptService.RefScript:12");
+        assert_eq!(
+            parse_script_location(&a),
+            Some(("ServerScriptService.RefScript".into(), Some(12)))
+        );
+        let b = line(Level::Error, "[Server] ServerScriptService.RefScript:3: boom");
+        assert_eq!(
+            parse_script_location(&b),
+            Some(("ServerScriptService.RefScript".into(), Some(3)))
+        );
+        let c = line(Level::Info, "Opened place.rbxl (39 instances)");
+        assert_eq!(parse_script_location(&c), None);
     }
 }

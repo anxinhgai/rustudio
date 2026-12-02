@@ -364,7 +364,7 @@ fn v3(v: &Value) -> Option<Vec3> {
 fn rand01() -> f32 {
     use std::cell::Cell;
     thread_local! {
-        static SEED: Cell<u64> = Cell::new(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1);
+        static SEED: Cell<u64> = Cell::new(rustudio_core::time::SystemTime::now().duration_since(rustudio_core::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1);
     }
     SEED.with(|s| {
         let mut x = s.get();
@@ -921,10 +921,40 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
                 if !d.class_of(src).is_some_and(|k| k == "MeshPart") {
                     return Err(rt_err("ApplyMesh requires an MeshPart object"));
                 }
-                ["MeshId", "MeshContent", "InitialSize", "PhysicalConfigData", "PhysicsData", "HasSkinnedMesh", "HasJointOffset", "JointOffset"]
+                let mut list: Vec<(&str, Variant)> = [
+                    "MeshContent",
+                    "InitialSize",
+                    "CollisionFidelity",
+                    "PhysicalConfigData",
+                    "PhysicsData",
+                    "UnscaledVolume",
+                    "UnscaledCofm",
+                    "UnscaledVolInertiaDiags",
+                    "UnscaledVolInertiaOffDiags",
+                    "HasSkinnedMesh",
+                    "HasJointOffset",
+                    "JointOffset",
+                ]
                     .into_iter()
                     .filter_map(|k| d.prop(src, k).map(|v| (k, v)))
-                    .collect()
+                    .collect();
+                // Keep MeshId populated alongside MeshContent for URI meshes
+                // (storing MeshContent alone clears legacy MeshId in store_prop),
+                // without clobbering an EditableMesh Object MeshContent.
+                let is_object_content = list.iter().any(|(k, v)| {
+                    *k == "MeshContent"
+                        && matches!(v, Variant::Content(c) if c.as_object().is_some())
+                });
+                if !is_object_content {
+                    if let Some(v) = d.prop(src, "MeshId") {
+                        if rustudio_core::doc::content_string(Some(v.clone()))
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            list.push(("MeshId", v));
+                        }
+                    }
+                }
+                list
             };
             for (k, v) in props {
                 store_prop(lua, this, k, v)?;

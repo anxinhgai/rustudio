@@ -5,13 +5,17 @@
 <h1 align="center">rustudio</h1>
 
 <p align="center">
+  <a href="https://web.rustudio.org"><img src="https://img.shields.io/badge/Web-web.rustudio.org-26bdfd?logo=webassembly&logoColor=white" alt="Open Rustudio Web"></a>
   <a href="https://discord.gg/pdVZpADpWr"><img src="https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white" alt="Join the rustudio Discord"></a>
 </p>
 
 **A native Linux/Windows/macOS/Android Roblox Studio, written in Rust.** Open, edit and save
+**Native iPhone/iPad and Android ports, plus the upstream Web build, are included in this fork.**
 Roblox places, press Play and run them with real Luau, physics, characters
 and GUIs, without Wine — on a desktop, or on a phone or tablet with a touch
 screen, where Studio has never run.
+
+> **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for rustudio. For mobile (iOS & Android) and browser access, use [web.rustudio.org](https://web.rustudio.org). Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
 
 ![Editing a place in rustudio](docs/images/editor.png)
 
@@ -50,7 +54,7 @@ screen, where Studio has never run.
 ## Install
 
 Download the latest build from the
-[releases page](https://github.com/rippelz/rustudio/releases):
+[releases page](https://github.com/rustudio-org/rustudio/releases):
 
 - **Linux (x86_64):** extract the archive and run `./install.sh`. It installs
   into `~/.local` and adds rustudio to your app launcher. Run it again from a
@@ -61,6 +65,11 @@ Download the latest build from the
 - **macOS 11+ (Apple Silicon and Intel):** unzip, move `rustudio.app` to
   Applications, and the first time right-click it > **Open** (it isn't
   notarized).
+- **Web (desktop & mobile browsers):** try it at
+  [web.rustudio.org](https://web.rustudio.org), or download `rustudio-web.tar.gz`
+  and run `./start.sh` to self-host ([docs/WEB.md](docs/WEB.md)).
+- **Android:** see the recommended Android fork,
+  [GoyDevv/Rustudio-Android](https://github.com/GoyDevv/Rustudio-Android).
 
 Uninstalling keeps your projects, settings, sign-in and downloaded content.
 Downloaded copies check for updates on start (verified against the release's
@@ -75,7 +84,7 @@ is on the releases page as well: install it with `adb install` or by opening
 it on the device. See [docs/ANDROID.md](docs/ANDROID.md).
 
 ```sh
-git clone https://github.com/rippelz/rustudio
+git clone https://github.com/rustudio-org/rustudio
 cd rustudio
 cargo build --release
 ./target/release/rustudio --demo           # sample scene
@@ -113,6 +122,8 @@ export RUSTUDIO_STUDIO_DIR=~/.var/app/org.vinegarhq.Vinegar/data/vinegar/version
 CI builds and tests on Linux, Windows and macOS (ARM and Intel), and builds
 the Android APKs.
 
+| Web (WASM — WebGPU / WebGL2) | Upstream support ([web.rustudio.org](https://web.rustudio.org)) |
+
 - **Windows:** data and caches live in `%LOCALAPPDATA%\rustudio`, settings
   in `%APPDATA%\rustudio`. Video playback is off, and native crashes don't
   write a crash report (panics do).
@@ -138,12 +149,15 @@ the Android APKs.
 
 Everything above works signed out. To open your own places or private
 assets, use the account button at the top right and choose **Sign in with
-your browser**, or paste your `.ROBLOSECURITY` cookie. rustudio keeps the
-session in your system keyring (the Keychain on macOS). See
-[docs/AUTH.md](docs/AUTH.md).
+your browser**, or paste your `.ROBLOSECURITY` cookie. On desktop, rustudio
+keeps the session in your system keyring (the Keychain on macOS); on hosted
+[web.rustudio.org](https://web.rustudio.org), sign in with `.ROBLOSECURITY`
+(stored locally in browser storage). See [docs/AUTH.md](docs/AUTH.md) and
+[docs/WEB.md](docs/WEB.md).
 
 ## Docs
 
+- [WEB.md](docs/WEB.md): browser build (WASM), self-hosting, and `web.rustudio.org` architecture
 - [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
 - [ANDROID.md](docs/ANDROID.md): the Android app — building the APK, touch input, the soft keyboard, graphics on a phone, device-run notes
 - [MECHANICS.md](docs/MECHANICS.md): every tuning number and where it comes from
@@ -166,5 +180,7 @@ first launch.
 
 ## License
 
-MIT OR Apache-2.0, at your option. Vendored crates in `vendor/` keep their
-own licences.
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+Forks and derivative works must remain under GPL-3.0, preserve copyright and
+license notices, and clearly state any changes made. Vendored crates in
+`vendor/` keep their own licences.

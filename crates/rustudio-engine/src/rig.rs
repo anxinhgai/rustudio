@@ -744,7 +744,7 @@ pub fn studio_character_file(rig: RigType) -> Option<std::path::PathBuf> {
         RigType::R15 => dir.join("characterR15DynamicHeadV2.rbxm"),
         RigType::R6 => dir.join("character.rbxm"),
     };
-    p.exists().then_some(p)
+    (rustudio_core::studio_vfs::exists_vfs_path(&p) || p.exists()).then_some(p)
 }
 
 fn dom_child(dom: &rbx_dom_weak::WeakDom, parent: Ref, name: &str) -> Option<Ref> {
@@ -784,9 +784,34 @@ pub fn insert_character(
     scales: &Scales,
     humanoid: InstanceBuilder,
 ) -> Ref {
-    match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
+    let model = match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
         Ok(m) => m,
         Err(humanoid) => dom.insert(parent, build_default(name, rig, colors, scales, humanoid)),
+    };
+    if rig == RigType::R15 {
+        turn_r15_grips(dom, model);
+    }
+    model
+}
+
+/// R15 hands' grips are turned -90° about X (Studio 0.747's
+/// CreateHumanoidModelFromDescription, empty description R15:
+/// LeftGripAttachment / RightGripAttachment r(-90, 0, 0); the default body
+/// file and the blocky stand-in have them unturned). tool_grip keeps a
+/// turned grip as it is, so a held tool sits as before.
+fn turn_r15_grips(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
+    let child = |dom: &rbx_dom_weak::WeakDom, of: Ref, n: &str| {
+        dom.get_by_ref(of)?.children().iter().copied().find(|c| dom.get_by_ref(*c).is_some_and(|i| i.name == n))
+    };
+    for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
+        let Some(att) = child(dom, model, hand).and_then(|h| child(dom, h, grip)) else { continue };
+        let Some(inst) = dom.get_by_ref_mut(att) else { continue };
+        let pos = match inst.properties.get(&ustr("CFrame")) {
+            Some(Variant::CFrame(cf)) => Vec3::new(cf.position.x, cf.position.y, cf.position.z),
+            _ => Vec3::ZERO,
+        };
+        let cf = Xform { pos, rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2) }.to_cframe();
+        inst.properties.insert(ustr("CFrame"), Variant::CFrame(cf));
     }
 }
 
@@ -798,7 +823,9 @@ fn take_from_file(
     parent: Ref,
     class: &str,
 ) -> Option<Ref> {
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = rustudio_core::studio_vfs::read_vfs_path(path)
+        .map(|b| b.as_ref().clone())
+        .or_else(|| std::fs::read(path).ok())?;
     let mut file = Document::decode(&bytes).ok()?;
     let root = file.root_ref();
     let top = dom_class_child(&file, root, class)?;
@@ -1168,6 +1195,33 @@ fn cf_prop(doc: &Document, r: Ref, name: &str) -> Xform {
     }
 }
 
+/// The classes `Rig::read` builds a rig's joints from.
+fn is_rig_joint(class: &str) -> bool {
+    matches!(class, "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
+}
+
+/// What `Rig::read` would build `model`'s joints from now, folded into one
+/// key: each rig joint that holds two parts, with its parts and frames. A
+/// key that changed means the rig read before is stale: a script rescaled
+/// the body (the joints' C0 / C1 or attachments moved), replaced a joint,
+/// or set an R15 AnimationConstraint's attachment after the character was
+/// taken (its Part0 / Part1 / C0 / C1 come from its attachments). Roblox
+/// reads joints as they are each step.
+pub fn joints_key(doc: &Document, model: Ref) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for i in doc.dom.descendants_of(model).filter(|i| is_rig_joint(&i.class)) {
+        let Some((p0, p1, c0, c1)) = joint_frames(doc, i.referent()) else { continue };
+        (i.referent(), p0, p1).hash(&mut h);
+        for x in [c0, c1] {
+            for f in x.pos.to_array().into_iter().chain(x.rot.to_cols_array()) {
+                f.to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 impl Rig {
     /// Reads the Motor6Ds of a character, ordered from the root outward,
     /// and attaches accessories by matching attachment names.
@@ -1178,9 +1232,7 @@ impl Rig {
         let mut motors: Vec<Joint> = doc
             .dom
             .descendants_of(model)
-            .filter(|i| {
-                matches!(i.class.as_str(), "Motor6D" | "Weld" | "ManualWeld" | "AnimationConstraint")
-            })
+            .filter(|i| is_rig_joint(&i.class))
             .filter_map(|i| {
                 let r = i.referent();
                 let (part0, part1, c0, c1) = joint_frames(doc, r)?;
@@ -1440,7 +1492,7 @@ impl Rig {
 /// Shared by native keyframe evaluation, NPC pose solving and its queries.
 /// Small groups stay on the caller to avoid waking workers for one avatar.
 pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPool> {
-    if rigs < 32 {
+    if cfg!(target_arch = "wasm32") || rigs < 32 {
         return None;
     }
     static POOL: std::sync::OnceLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::OnceLock::new();
@@ -1459,7 +1511,8 @@ pub fn character_pool(rigs: usize) -> Option<&'static rapier3d::rayon::ThreadPoo
 
 /// Writes solved part CFrames into a document.
 pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustudio_core::RefMap>) {
-    let key = ustr("CFrame");
+    static CFRAME_KEY: std::sync::OnceLock<rbx_dom_weak::Ustr> = std::sync::OnceLock::new();
+    let key = *CFRAME_KEY.get_or_init(|| ustr("CFrame"));
     for (r, xf) in pose {
         let target = match map {
             Some(m) => match m.get(r) {
@@ -1470,12 +1523,32 @@ pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustud
         };
         if let Some(inst) = doc.dom.get_by_ref_mut(target) {
             let value = Variant::CFrame(xf.to_cframe());
-            if inst.properties.get(&key) != Some(&value) {
-                inst.properties.insert(key, value);
-                doc.mark_prop(target, key);
+            match inst.properties.get_mut(&key) {
+                Some(slot) => {
+                    if *slot != value {
+                        *slot = value;
+                        doc.mark_prop(target, key);
+                    }
+                }
+                None => {
+                    inst.properties.insert(key, value);
+                    doc.mark_prop(target, key);
+                }
             }
         }
     }
+}
+
+/// Moves `model`'s parts to where its joints put them from its
+/// HumanoidRootPart, at rest. Studio's CreateHumanoidModelFromDescription
+/// R15 parts sit there (empty description, relative to the root: Head y
+/// 1.674, UpperTorso 0.250, feet -3.036, hands x ±1.472, all where the
+/// joints' attachments solve to; the file's own part CFrames are off).
+pub fn place_by_joints(doc: &mut Document, model: Ref) {
+    let Some(hrp) = doc.find_named(model, "HumanoidRootPart") else { return };
+    let root = cf_prop(doc, hrp, "CFrame");
+    let pose = Rig::read(doc, model).solve(root, &HashMap::new());
+    write_pose(doc, &pose, None);
 }
 
 
@@ -1565,6 +1638,60 @@ mod tests {
         assert!((at(&bent) - at(&after)).length() > 0.3);
     }
 
+    /// An R15 AnimationConstraint with no Attachment0 when the character is
+    /// taken (a script sets it later): read then, the rig has no
+    /// RightShoulder and nothing past it. `joints_key` changes once the
+    /// attachment is there, and the rig read again poses the arm: a
+    /// RightShoulder Transform of 157° about X (an arm raised overhead) puts
+    /// the hand above the shoulder and in front of the body
+    /// (Part1 = Part0 · Attachment0 · Transform · Attachment1⁻¹).
+    #[test]
+    fn a_rig_read_before_a_joint_held_its_parts_is_read_again() {
+        let (mut d, m) = spawn(RigType::R15);
+        upgrade_rig(&mut d.dom, m);
+        // As a file or Team Create holds them: the attachments, not the
+        // derived Part0 / Part1 / C0 / C1 (api-dump.json: Hidden,
+        // NotReplicated, neither loaded nor saved).
+        let constraints: Vec<Ref> = d.dom.descendants_of(m).filter(|i| i.class == "AnimationConstraint").map(|i| i.referent()).collect();
+        for c in constraints {
+            let props = &mut d.dom.get_by_ref_mut(c).unwrap().properties;
+            for k in ["Part0", "Part1", "C0", "C1"] {
+                props.remove(&ustr(k));
+            }
+        }
+        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let shoulder = d
+            .dom
+            .descendants_of(m)
+            .find(|i| i.class == "AnimationConstraint" && i.name == "RightShoulder")
+            .map(|i| i.referent())
+            .unwrap();
+        let Some(Variant::Ref(a0)) = d.prop(shoulder, "Attachment0") else { panic!() };
+        let full = joints_key(&d, m);
+        d.dom.get_by_ref_mut(shoulder).unwrap().properties.insert(ustr("Attachment0"), Variant::Ref(Ref::none()));
+        let early = Rig::read(&d, m);
+        // RightShoulder, and RightElbow / RightWrist past it, can't be placed.
+        assert_eq!(early.joints.len(), 12);
+        let key = joints_key(&d, m);
+        assert_ne!(key, full);
+        assert_eq!(key, joints_key(&d, m));
+        d.dom.get_by_ref_mut(shoulder).unwrap().properties.insert(ustr("Attachment0"), Variant::Ref(a0));
+        assert_eq!(joints_key(&d, m), full);
+        let rig = Rig::read(&d, m);
+        assert_eq!(rig.joints.len(), 15);
+        let mut t = HashMap::new();
+        t.insert(shoulder, Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(157f32.to_radians()) });
+        let pose = rig.solve(ident, &t);
+        let at = |name: &str| pose.iter().find(|(r, _)| Some(*r) == d.find_named(m, name)).unwrap().1;
+        let (torso, hand) = (at("UpperTorso"), at("RightHand"));
+        let hand = torso.inverse().apply(hand.pos);
+        assert!(hand.y > 1.0 && hand.z < -0.2 && hand.x > 0.5, "{hand:?}");
+        // A rescale moving the shoulder's attachment changes the key too.
+        let cf = |x: f32| Variant::CFrame(CFrame::new(Vector3::new(x, 0.5, 0.0), rbx_dom_weak::types::Matrix3::identity()));
+        d.dom.get_by_ref_mut(a0).unwrap().properties.insert(ustr("CFrame"), cf(1.2));
+        assert_ne!(joints_key(&d, m), full);
+    }
+
     #[test]
     fn r6_rig_and_motor_transform() {
         let (d, m) = spawn(RigType::R6);
@@ -1642,6 +1769,39 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    fn inserted_r15() -> (Document, Ref) {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = insert_character(&mut d.dom, ws, "P", RigType::R15, &BodyColors::default(), &Scales::default(),
+            InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        (d, m)
+    }
+
+    #[test]
+    fn place_by_joints_moves_parts_to_their_joints() {
+        let (mut d, m) = inserted_r15();
+        let head = d.find_named(m, "Head").unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let want = Rig::read(&d, m).solve(cf_prop(&d, hrp, "CFrame"), &HashMap::new())
+            .into_iter().find(|(r, _)| *r == head).unwrap().1;
+        let mut moved = cf_prop(&d, head, "CFrame");
+        moved.pos += Vec3::new(0.0, 5.0, 0.0);
+        d.dom.get_by_ref_mut(head).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(moved.to_cframe()));
+        place_by_joints(&mut d, m);
+        let got = cf_prop(&d, head, "CFrame");
+        assert!((got.pos - want.pos).length() < 1e-4, "{:?} vs {:?}", got.pos, want.pos);
+    }
+
+    #[test]
+    fn r15_grip_attachments_turn_like_studio() {
+        let (d, m) = inserted_r15();
+        for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
+            let att = d.find_named(d.find_named(m, hand).unwrap(), grip).unwrap();
+            let rot = cf_prop(&d, att, "CFrame").rot;
+            assert!(rot.abs_diff_eq(Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2), 1e-4), "{grip}: {rot:?}");
+        }
     }
 }
 

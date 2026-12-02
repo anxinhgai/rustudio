@@ -23,7 +23,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::RwLock;
-use std::time::Instant;
+use crate::time::Instant;
 
 use serde_json::Value;
 
@@ -60,6 +60,15 @@ pub enum OptKind {
     Bool,
     /// (saved value, shown text)
     Choice(&'static [(&'static str, &'static str)]),
+    /// Continuous numeric setting with a slider and typed input.
+    Float {
+        default: f32,
+        min: f32,
+        max: f32,
+        slider_min: f32,
+        slider_max: f32,
+        log: bool,
+    },
     Path,
 }
 
@@ -265,6 +274,44 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
     Opt {
+        key: "camera_sensitivity",
+        cat: "Camera",
+        label: "Camera sensitivity",
+        desc: "Scales viewport camera mouse look speed (right-drag and Alt-drag orbit). Lower this if a high-DPI mouse feels too sensitive. 1.00 matches Studio.",
+        env: "RUSTUDIO_CAMERA_SENSITIVITY",
+        kind: OptKind::Float {
+            default: CAMERA_SENSITIVITY_DEFAULT,
+            min: CAMERA_SENSITIVITY_MIN,
+            max: CAMERA_SENSITIVITY_MAX,
+            slider_min: 0.05,
+            slider_max: 4.0,
+            log: true,
+        },
+    },
+    Opt {
+        key: "play_mouse_sensitivity",
+        cat: "Camera",
+        label: "Playtest mouse sensitivity",
+        desc: "Scales raw mouse look input during Play (multiplies Roblox's in-game Camera Sensitivity). Lower this if a high-DPI mouse feels too fast in Play. 1.00 matches Studio.",
+        env: "RUSTUDIO_PLAY_MOUSE_SENSITIVITY",
+        kind: OptKind::Float {
+            default: CAMERA_SENSITIVITY_DEFAULT,
+            min: CAMERA_SENSITIVITY_MIN,
+            max: CAMERA_SENSITIVITY_MAX,
+            slider_min: 0.05,
+            slider_max: 4.0,
+            log: true,
+        },
+    },
+    Opt {
+        key: "camera_invert_y",
+        cat: "Camera",
+        label: "Invert camera Y",
+        desc: "Inverts vertical mouse look when right-dragging or Alt-dragging in the editor viewport.",
+        env: "RUSTUDIO_CAMERA_INVERT_Y",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "solver",
         cat: "Physics",
         label: "Physics solver",
@@ -432,6 +479,23 @@ fn file_for(persist: bool, deterministic: bool, explicit: Option<PathBuf>) -> Op
 
 /// Startup (main): loads the saved options for runs a person drives.
 pub fn init(persist: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !persist {
+            return;
+        }
+        let vals = web_sys::window()
+            .and_then(|w| w.local_storage().ok().flatten())
+            .and_then(|st| st.get_item("rustudio_settings_v1").ok().flatten())
+            .and_then(|t| serde_json::from_str::<serde_json::Map<String, Value>>(&t).ok())
+            .unwrap_or_default();
+        let mut s = STORE.write().unwrap();
+        s.vals = Some(vals);
+        s.file = Some(PathBuf::from("rustudio_settings_v1"));
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let file = file_for(
         persist,
         std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some(),
@@ -451,6 +515,7 @@ pub fn init(persist: bool) {
     let mut s = STORE.write().unwrap();
     s.vals = Some(vals);
     s.file = Some(f);
+    }
 }
 
 fn saved(key: &str) -> Option<Value> {
@@ -486,12 +551,23 @@ pub fn flush() {
         let Some(f) = s.file.clone() else { return };
         (f, serde_json::to_string_pretty(&Value::Object(s.vals.clone().unwrap_or_default())).unwrap_or_default())
     };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = file;
+        if let Some(st) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+            let _ = st.set_item("rustudio_settings_v1", &text);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = file.with_extension("json.tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
+    }
     }
 }
 
@@ -506,6 +582,93 @@ pub fn tick() {
 
 fn env(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+pub const CAMERA_SENSITIVITY_DEFAULT: f32 = 1.0;
+pub const CAMERA_SENSITIVITY_MIN: f32 = 0.01;
+pub const CAMERA_SENSITIVITY_MAX: f32 = 10.0;
+
+/// Parses a positive numeric multiplier ("0.25", "0.25x", "25%") clamped to `[min, max]`.
+pub fn parse_float(raw: &str, min: f32, max: f32) -> Option<f32> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let val = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f32>().ok()? / 100.0
+    } else {
+        t.trim_end_matches(|c: char| c == 'x' || c == 'X')
+            .trim()
+            .parse::<f32>()
+            .ok()?
+    };
+    (val.is_finite() && val > 0.0).then(|| val.clamp(min, max))
+}
+
+pub fn format_float(v: f32) -> String {
+    format!("{v:.2}")
+}
+
+pub fn resolve_float(env: Option<&str>, saved: Option<&Value>, default: f32, min: f32, max: f32) -> f32 {
+    if let Some(raw) = env {
+        return parse_float(raw, min, max).unwrap_or(default);
+    }
+    if let Some(v) = saved {
+        if let Some(n) = v.as_f64() {
+            let f = n as f32;
+            if f.is_finite() && f > 0.0 {
+                return f.clamp(min, max);
+            }
+        } else if let Some(s) = v.as_str() {
+            if let Some(f) = parse_float(s, min, max) {
+                return f;
+            }
+        }
+    }
+    default
+}
+
+pub fn resolve_bool_off_default(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+        }
+        None => saved.and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+/// Viewport camera look sensitivity multiplier (`RUSTUDIO_CAMERA_SENSITIVITY`,
+/// then saved, then `1.0`).
+pub fn camera_sensitivity() -> f32 {
+    resolve_float(
+        env("RUSTUDIO_CAMERA_SENSITIVITY").as_deref(),
+        saved("camera_sensitivity").as_ref(),
+        CAMERA_SENSITIVITY_DEFAULT,
+        CAMERA_SENSITIVITY_MIN,
+        CAMERA_SENSITIVITY_MAX,
+    )
+}
+
+/// Playtest raw mouse look sensitivity multiplier (`RUSTUDIO_PLAY_MOUSE_SENSITIVITY`,
+/// then saved, then `1.0`).
+pub fn play_mouse_sensitivity() -> f32 {
+    resolve_float(
+        env("RUSTUDIO_PLAY_MOUSE_SENSITIVITY").as_deref(),
+        saved("play_mouse_sensitivity").as_ref(),
+        CAMERA_SENSITIVITY_DEFAULT,
+        CAMERA_SENSITIVITY_MIN,
+        CAMERA_SENSITIVITY_MAX,
+    )
+}
+
+/// Invert vertical camera look in the editor viewport (`RUSTUDIO_CAMERA_INVERT_Y`,
+/// then saved, then `false`).
+pub fn camera_invert_y() -> bool {
+    resolve_bool_off_default(
+        env("RUSTUDIO_CAMERA_INVERT_Y").as_deref(),
+        saved("camera_invert_y").as_ref(),
+    )
 }
 
 /// The solver: `RUSTUDIO_SOLVER` (as before: unset/empty/studio, rapier,
@@ -562,10 +725,10 @@ pub fn spin_guard_now() -> bool {
     resolve_spin_guard(env("RUSTUDIO_SOLVER_GYRO_GUARD").as_deref(), saved("spin_guard").as_ref())
 }
 
-/// Live cloud data in a published place, as Studio has it (the game's API
-/// access setting then decides whether writes are allowed): unless
-/// `RUSTUDIO_DATA_MODE=memory` (or the older `RUSTUDIO_LIVE_DATA` set to
-/// anything but "1") or the saved "In memory only".
+/// Live cloud data in a published place, as Studio has it. The newer
+/// `RUSTUDIO_DATA_MODE=memory|studio` wins, then the legacy boolean switch,
+/// then the saved string/bool value. Native and Web both default to live;
+/// callers can still select the in-memory sandbox explicitly.
 pub fn resolve_live_data(mode_env: Option<&str>, legacy_env: Option<&str>, saved: Option<&Value>) -> bool {
     if let Some(v) = mode_env {
         return v.trim() != "memory";
@@ -573,7 +736,11 @@ pub fn resolve_live_data(mode_env: Option<&str>, legacy_env: Option<&str>, saved
     if let Some(v) = legacy_env {
         return v == "1";
     }
-    saved.and_then(Value::as_str) != Some("memory")
+    match saved {
+        Some(Value::String(v)) => v != "memory",
+        Some(Value::Bool(v)) => *v,
+        _ => true,
+    }
 }
 
 /// Project paths outside the project's repository: `RUSTUDIO_PROJECT_ANY_PATH=1`
@@ -834,6 +1001,7 @@ pub fn restart_pending(o: &Opt) -> bool {
     let now = match shown(o) {
         Shown::Bool(b) => b.to_string(),
         Shown::Choice(n) => n.to_string(),
+        Shown::Float(f) => format_float(f),
         Shown::Path(p) => p,
     };
     let mut first = FIRST_SHOWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -845,6 +1013,7 @@ pub fn restart_pending(o: &Opt) -> bool {
 pub enum Shown {
     Bool(bool),
     Choice(usize),
+    Float(f32),
     Path(String),
 }
 
@@ -904,6 +1073,9 @@ pub fn performance_value(key: &str) -> &'static str {
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
+        "camera_sensitivity" => Shown::Float(camera_sensitivity()),
+        "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
+        "camera_invert_y" => Shown::Bool(camera_invert_y()),
         "solver" => Shown::Choice(if solver_now() == SolverKind::Rapier { 1 } else { 0 }),
         "spin_guard" => Shown::Bool(spin_guard_now()),
         "client_link" => Shown::Bool(client_link_now()),
@@ -938,15 +1110,28 @@ pub fn inactive(o: &Opt) -> Option<&'static str> {
 }
 
 /// The default of an on/off option (Use live DataStores, project paths
-/// outside the repository and built-in plugins start off; Roblox's CoreScripts
-/// start on).
+/// outside the repository, built-in plugins and invert camera Y start off;
+/// Roblox's CoreScripts start on).
 pub fn bool_default(key: &str) -> bool {
-    !matches!(key, "project_any_path" | "builtin_plugins")
+    if key == "live_data" {
+        return cfg!(target_arch = "wasm32");
+    }
+    !matches!(key, "project_any_path" | "builtin_plugins" | "camera_invert_y")
 }
 
 /// The dialog writes a value: defaults are removed from the file.
 pub fn set_bool(key: &str, b: bool) {
     set(key, (b != bool_default(key)).then_some(Value::Bool(b)));
+}
+
+pub fn set_float(key: &str, v: f32, default: f32, min: f32, max: f32) {
+    if !v.is_finite() {
+        return;
+    }
+    let clamped = v.clamp(min, max);
+    let rounded = ((clamped as f64) * 10_000.0).round() / 10_000.0;
+    let keep = (rounded - default as f64).abs() > 1e-4;
+    set(key, keep.then(|| serde_json::json!(rounded)));
 }
 
 /// The Editor frame limit's presets (any other whole number can be typed in).
@@ -988,6 +1173,32 @@ pub fn set_choice(key: &str, v: &str, default: &str) {
 pub fn set_path(key: &str, v: &str) {
     let t = v.trim();
     set(key, (!t.is_empty()).then(|| Value::String(t.to_string())));
+}
+
+static MOBILE_UI_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // 0=unset, 1=false, 2=true
+
+/// Opt-in touch-first Mobile Studio UI.
+pub fn mobile_ui() -> bool {
+    match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => false,
+    }
+}
+
+pub fn set_mobile_ui(enabled: bool) {
+    MOBILE_UI_OVERRIDE.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+static POINTER_LOCK_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// HTML5 Pointer Lock for camera orbit, Shift Lock, and First Person on web (on by default).
+pub fn pointer_lock() -> bool {
+    POINTER_LOCK_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_pointer_lock(enabled: bool) {
+    POINTER_LOCK_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1197,5 +1408,47 @@ mod tests {
         assert_eq!(file_for(true, true, None), None);
         assert_eq!(file_for(false, true, Some("/x.json".into())), None);
         assert_eq!(file_for(false, false, Some("/x.json".into())), Some(PathBuf::from("/x.json")));
+    }
+
+    #[test]
+    fn camera_sensitivity_parses_resolves_and_saves() {
+        // Parsing multipliers, x-suffix, percentages, clamping, and junk.
+        assert_eq!(parse_float("0.25", 0.01, 10.0), Some(0.25));
+        assert_eq!(parse_float(" 0.15x ", 0.01, 10.0), Some(0.15));
+        assert_eq!(parse_float("25%", 0.01, 10.0), Some(0.25));
+        assert_eq!(parse_float("0.001", 0.01, 10.0), Some(0.01));
+        assert_eq!(parse_float("50", 0.01, 10.0), Some(10.0));
+        assert_eq!(parse_float("0", 0.01, 10.0), None);
+        assert_eq!(parse_float("-1", 0.01, 10.0), None);
+        assert_eq!(parse_float("nope", 0.01, 10.0), None);
+
+        // Resolution priority: env > saved > default.
+        assert_eq!(resolve_float(None, None, 1.0, 0.01, 10.0), 1.0);
+        assert_eq!(resolve_float(None, Some(&json!(0.2)), 1.0, 0.01, 10.0), 0.2);
+        assert_eq!(resolve_float(None, Some(&json!("0.3")), 1.0, 0.01, 10.0), 0.3);
+        assert_eq!(resolve_float(Some("0.15"), Some(&json!(0.2)), 1.0, 0.01, 10.0), 0.15);
+        assert_eq!(resolve_float(Some("bad"), Some(&json!(0.2)), 1.0, 0.01, 10.0), 1.0);
+        assert_eq!(resolve_float(None, Some(&json!(-5.0)), 1.0, 0.01, 10.0), 1.0);
+
+        // Invert camera Y defaults off, env > saved > default.
+        assert!(!bool_default("camera_invert_y"));
+        assert!(!resolve_bool_off_default(None, None));
+        assert!(resolve_bool_off_default(None, Some(&json!(true))));
+        assert!(resolve_bool_off_default(Some("1"), Some(&json!(false))));
+        assert!(!resolve_bool_off_default(Some("0"), Some(&json!(true))));
+        assert!(resolve_bool_off_default(Some("true"), None));
+
+        // Saving removes default and stores non-defaults cleanly.
+        set_float("camera_sensitivity", 0.2, 1.0, 0.01, 10.0);
+        assert_eq!(saved("camera_sensitivity"), Some(json!(0.2)));
+        assert!((camera_sensitivity() - 0.2).abs() < 1e-6);
+        set_float("camera_sensitivity", 1.0, 1.0, 0.01, 10.0);
+        assert_eq!(saved("camera_sensitivity"), None);
+        assert!((camera_sensitivity() - 1.0).abs() < 1e-6);
+
+        set_float("play_mouse_sensitivity", 0.35, 1.0, 0.01, 10.0);
+        assert_eq!(saved("play_mouse_sensitivity"), Some(json!(0.35)));
+        set_float("play_mouse_sensitivity", 1.0, 1.0, 0.01, 10.0);
+        assert_eq!(saved("play_mouse_sensitivity"), None);
     }
 }

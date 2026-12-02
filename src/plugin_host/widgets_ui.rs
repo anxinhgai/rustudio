@@ -247,7 +247,7 @@ pub fn float_size(tab: &Tab) -> Option<[f32; 2]> {
         })
 }
 
-/// Maps a RusTudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
+/// Maps a Rustudio bundled Studio plugin (`rustudio_<Name>`) to its exact row
 /// in `crate::panels::PLACEMENTS` (from `STUDIO-PANELS.md`) so it docks in the
 /// same slot/side as real Roblox Studio rather than the generic third-party
 /// plugin strip. Returns `None` for plugins that should float via their own
@@ -682,6 +682,33 @@ impl Editor {
         } else {
             t
         }
+    }
+
+    /// All currently wanted plugin dock/floating widget slots for the front
+    /// DataModel (used by Mobile UI to present `DockWidgetPluginGui` panels as
+    /// touch-friendly floating windows).
+    pub fn active_plugin_widget_slots(&self) -> Vec<(u32, String, [f32; 2])> {
+        let r = reg();
+        let mut out = Vec::new();
+        for (i, s) in self.plugin_ui.slots.iter().enumerate() {
+            if !s.want {
+                continue;
+            }
+            let (title, float) = r
+                .slots
+                .get(i)
+                .map(|rs| {
+                    let t = if rs.title.trim().is_empty() {
+                        "Plugin Widget".to_string()
+                    } else {
+                        rs.title.clone()
+                    };
+                    (t, rs.float)
+                })
+                .unwrap_or_else(|| ("Plugin Widget".to_string(), [320.0, 260.0]));
+            out.push((i as u32, title, float));
+        }
+        out
     }
 
     /// The user clicked the panel's ×.
@@ -1165,12 +1192,25 @@ impl Editor {
                 let _took = slot.gui.input(&ctx, &resp, rect);
             }
             XGui::Over(p) => {
+                // Plugins read Selection:Get() during PluginDrag* (no instance list in the event).
+                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
+                    if doc.selection != refs {
+                        doc.selection = refs;
+                    }
+                }
                 // (egui hovers only the dragged row: the GUI hears the pointer as given)
                 slot.gui.pointer_override = Some(p);
                 let _took = slot.gui.input(&ctx, &resp, rect);
                 slot.gui.pointer_override = None;
             }
-            XGui::Drop(p) => slot.gui.drop_release(p, rect),
+            XGui::Drop(p) => {
+                if let Some(refs) = crate::explorer::explorer_drag_refs(&ctx) {
+                    if doc.selection != refs {
+                        doc.selection = refs;
+                    }
+                }
+                slot.gui.drop_release(p, rect);
+            }
             XGui::Skip => {}
         }
         let typing = slot.gui.keyboard(&ctx, doc);

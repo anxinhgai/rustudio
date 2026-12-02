@@ -39,6 +39,9 @@ pub struct Creator {
     pub name: String,
     /// 1 user, 2 group (Toolbox's numbering).
     pub kind: u8,
+    /// Creator Store ID/phone verification (`creator.verified` / `isVerifiedCreator`).
+    /// This is NOT Roblox's blue Verified Badge (`hasVerifiedBadge`); Studio
+    /// shows no badge when `true` and an unverified warning icon when `false`.
     pub verified: bool,
 }
 

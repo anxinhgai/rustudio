@@ -1,5 +1,5 @@
 //! Comprehensive end-to-end QA, headless UI, R15 rig lifecycle, and Curve Editor
-//! integration tests for RusTudio's native 1:1 Animation Editor port.
+//! integration tests for Rustudio's native 1:1 Animation Editor port.
 
 use std::path::PathBuf;
 
@@ -447,6 +447,48 @@ fn headless_ui_renders_all_floating_windows_dialogs_menus_and_toasts() {
             asset_id_text: "123456".to_string(),
             error: None,
         },
+        ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
+            title: "Walk".to_string(),
+            description: "Loop".to_string(),
+            creators: vec![crate::anim_editor::publish::PublishCreator {
+                group_id: None,
+                label: "Me (tester)".to_string(),
+            }],
+            signed_in: true,
+            ..Default::default()
+        }),
+        ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
+            title: "Walk".to_string(),
+            overwrite_mode: true,
+            existing_asset_id_text: "99110011".to_string(),
+            existing_animations: vec![crate::anim_editor::publish::ExistingAnimation {
+                id: 99110011,
+                name: "Walk".to_string(),
+            }],
+            existing_loaded_for: Some(None),
+            creators: vec![crate::anim_editor::publish::PublishCreator {
+                group_id: None,
+                label: "Me (tester)".to_string(),
+            }],
+            signed_in: true,
+            ..Default::default()
+        }),
+        ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
+            title: "Walk".to_string(),
+            signed_in: true,
+            status: crate::anim_editor::state::PublishStatus::Uploading,
+            ..Default::default()
+        }),
+        ActiveDialog::PublishToRoblox(crate::anim_editor::state::PublishToRobloxState {
+            title: "Walk".to_string(),
+            signed_in: true,
+            status: crate::anim_editor::state::PublishStatus::Succeeded {
+                asset_id: 99110011,
+                revision_id: Some(1),
+                copied: false,
+            },
+            ..Default::default()
+        }),
         ActiveDialog::InProgress {
             text: "Importing...".to_string(),
             cancellable: true,

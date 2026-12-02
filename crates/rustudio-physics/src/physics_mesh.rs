@@ -32,8 +32,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use glam::Vec3;
-use rbx_dom_weak::types::{Ref, Variant};
+use glam::{DVec3, Vec3};
+use rbx_dom_weak::types::{Ref, SharedString, Variant, Vector3};
+use rbx_dom_weak::ustr;
 
 use rustudio_core::doc::Document;
 
@@ -512,6 +513,407 @@ pub fn scale(initial: Vec3, size: Vec3) -> Vec3 {
 /// A one-hull blob: a 2×2×2 cube encoded as Studio does (8 vertices,
 /// 12 triangles, 23 CLERS bits from Laser Tag's Trim_Kit_A blob).
 ///
+/// Precomputed Roblox `TriangleMeshPart` physical data (`PhysicalConfigData`
+/// `CSGPHS` v8 blob plus the four `Unscaled*` mass/inertia properties in
+/// `InitialSize` space).
+#[derive(Debug, Clone)]
+pub struct PhysicalConfig {
+    pub data: Vec<u8>,
+    pub unscaled_volume: f32,
+    pub unscaled_cofm: Vec3,
+    pub unscaled_vol_inertia_diags: Vec3,
+    pub unscaled_vol_inertia_off_diags: Vec3,
+}
+
+impl PhysicalConfig {
+    /// Returns the 5 DOM property pairs (`PhysicalConfigData` + `Unscaled*`).
+    pub fn dom_properties(&self) -> [(rbx_dom_weak::Ustr, Variant); 5] {
+        [
+            (ustr("PhysicalConfigData"), Variant::SharedString(SharedString::new(self.data.clone()))),
+            (ustr("UnscaledVolume"), Variant::Float32(self.unscaled_volume)),
+            (
+                ustr("UnscaledCofm"),
+                Variant::Vector3(Vector3::new(self.unscaled_cofm.x, self.unscaled_cofm.y, self.unscaled_cofm.z)),
+            ),
+            (
+                ustr("UnscaledVolInertiaDiags"),
+                Variant::Vector3(Vector3::new(
+                    self.unscaled_vol_inertia_diags.x,
+                    self.unscaled_vol_inertia_diags.y,
+                    self.unscaled_vol_inertia_diags.z,
+                )),
+            ),
+            (
+                ustr("UnscaledVolInertiaOffDiags"),
+                Variant::Vector3(Vector3::new(
+                    self.unscaled_vol_inertia_off_diags.x,
+                    self.unscaled_vol_inertia_off_diags.y,
+                    self.unscaled_vol_inertia_off_diags.z,
+                )),
+            ),
+        ]
+    }
+}
+
+/// Encodes a Box-fidelity `PhysicalConfigData` (`CSGPHS\0\0\0\0BLOCK`).
+pub fn encode_block() -> Vec<u8> {
+    b"CSGPHS\0\0\0\0BLOCK".to_vec()
+}
+
+/// Builds a `PhysicalConfig` for `CollisionFidelity.Box` at `initial_size`.
+pub fn build_box_physical_config(initial_size: Vec3) -> PhysicalConfig {
+    let s = initial_size.max(Vec3::splat(0.05));
+    let vol = s.x * s.y * s.z;
+    let diags = Vec3::new(s.y * s.y + s.z * s.z, s.x * s.x + s.z * s.z, s.x * s.x + s.y * s.y) * (vol / 12.0);
+    PhysicalConfig {
+        data: encode_block(),
+        unscaled_volume: vol,
+        unscaled_cofm: Vec3::ZERO,
+        unscaled_vol_inertia_diags: diags,
+        unscaled_vol_inertia_off_diags: Vec3::ZERO,
+    }
+}
+
+struct CanonicalHull {
+    verts: Vec<Vec3>,
+    faces: Vec<[usize; 3]>,
+}
+
+fn canonicalize_hull(points: &[Vec3]) -> Option<CanonicalHull> {
+    if points.len() < 4 {
+        return None;
+    }
+    let pts: Vec<_> = points
+        .iter()
+        .filter(|p| p.is_finite())
+        .map(|p| rapier3d::prelude::Vector::new(p.x, p.y, p.z))
+        .collect();
+    if pts.len() < 4 {
+        return None;
+    }
+    let Ok(Ok((raw_verts, raw_faces))) =
+        rustudio_core::crash::recoverable(|| rapier3d::parry::transformation::try_convex_hull(&pts))
+    else {
+        return None;
+    };
+    if raw_faces.len() < 4 {
+        return None;
+    }
+    // Compact only vertices referenced by non-degenerate faces.
+    let mut remap = vec![usize::MAX; raw_verts.len()];
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::with_capacity(raw_faces.len());
+    for f in &raw_faces {
+        let [a, b, c] = f.map(|i| {
+            let p = raw_verts[i as usize];
+            Vec3::new(p.x, p.y, p.z)
+        });
+        if (b - a).cross(c - a).length_squared() < 1e-14 {
+            continue;
+        }
+        let mut idx = [0usize; 3];
+        for k in 0..3 {
+            let old = f[k] as usize;
+            if remap[old] == usize::MAX {
+                let p = raw_verts[old];
+                remap[old] = verts.len();
+                verts.push(Vec3::new(p.x, p.y, p.z));
+            }
+            idx[k] = remap[old];
+        }
+        if idx[0] != idx[1] && idx[1] != idx[2] && idx[0] != idx[2] {
+            faces.push(idx);
+        }
+    }
+    if verts.len() < 4 || faces.len() < 4 {
+        return None;
+    }
+    // Ensure consistent outward CCW winding relative to the centroid.
+    let centre = verts.iter().copied().sum::<Vec3>() / verts.len() as f32;
+    for f in &mut faces {
+        let [a, b, c] = [verts[f[0]], verts[f[1]], verts[f[2]]];
+        if (b - a).cross(c - a).dot(a - centre) < 0.0 {
+            f.swap(1, 2);
+        }
+    }
+    Some(CanonicalHull { verts, faces })
+}
+
+/// Rossignac Edgebreaker CLERS encoder for a closed genus-0 triangulated hull.
+/// Returns `(ordered_vertices, clers_bits)` where `ordered_vertices.len() == hull.verts.len()`.
+fn edgebreaker_encode(hull: &CanonicalHull) -> (Vec<Vec3>, Vec<u8>) {
+    let n_tri = hull.faces.len();
+    let n_vert = hull.verts.len();
+    let n_corners = n_tri * 3;
+    let mut cv = vec![0usize; n_corners];
+    let mut half_edges: HashMap<(usize, usize), usize> = HashMap::with_capacity(n_corners);
+    let mut manifold = true;
+    for (ti, f) in hull.faces.iter().enumerate() {
+        for k in 0..3 {
+            let c = ti * 3 + k;
+            cv[c] = f[k];
+            let edge = (f[(k + 1) % 3], f[(k + 2) % 3]);
+            if half_edges.insert(edge, c).is_some() {
+                manifold = false;
+            }
+        }
+    }
+    let mut opp = vec![usize::MAX; n_corners];
+    if manifold {
+        for (ti, f) in hull.faces.iter().enumerate() {
+            for k in 0..3 {
+                let c = ti * 3 + k;
+                let twin = (f[(k + 2) % 3], f[(k + 1) % 3]);
+                if let Some(&oc) = half_edges.get(&twin) {
+                    opp[c] = oc;
+                } else {
+                    manifold = false;
+                }
+            }
+        }
+    }
+    let next = |c: usize| (c / 3) * 3 + (c + 1) % 3;
+    let prev = |c: usize| (c / 3) * 3 + (c + 2) % 3;
+
+    if manifold && n_corners >= 12 {
+        let mut tri_vis = vec![false; n_tri];
+        let mut vert_vis = vec![false; n_vert];
+        let mut ordered = Vec::with_capacity(n_vert);
+        let mut bits = Vec::with_capacity(n_tri * 2);
+
+        // Initial triangle 0 (emits 3 vertices, no CLERS symbol).
+        tri_vis[0] = true;
+        for c in 0..3 {
+            let v = cv[c];
+            vert_vis[v] = true;
+            ordered.push(hull.verts[v]);
+        }
+
+        let mut stack: Vec<usize> = vec![opp[0]];
+        while let Some(mut c) = stack.pop() {
+            loop {
+                let t = c / 3;
+                if tri_vis[t] {
+                    break;
+                }
+                tri_vis[t] = true;
+                let v = cv[c];
+                let r = opp[prev(c)];
+                let l = opp[next(c)];
+                if !vert_vis[v] {
+                    // C = 0
+                    vert_vis[v] = true;
+                    ordered.push(hull.verts[v]);
+                    bits.push(0);
+                    c = r;
+                } else {
+                    let r_vis = tri_vis[r / 3];
+                    let l_vis = tri_vis[l / 3];
+                    match (r_vis, l_vis) {
+                        (true, true) => {
+                            // E = 111
+                            bits.extend_from_slice(&[1, 1, 1]);
+                            break;
+                        }
+                        (true, false) => {
+                            // R = 101
+                            bits.extend_from_slice(&[1, 0, 1]);
+                            c = l;
+                        }
+                        (false, true) => {
+                            // L = 110
+                            bits.extend_from_slice(&[1, 1, 0]);
+                            c = r;
+                        }
+                        (false, false) => {
+                            // S = 100
+                            bits.extend_from_slice(&[1, 0, 0]);
+                            stack.push(l);
+                            c = r;
+                        }
+                    }
+                }
+            }
+        }
+        if ordered.len() == n_vert && tri_vis.iter().all(|&x| x) {
+            return (ordered, bits);
+        }
+    }
+
+    // Fallback for non-manifold hull triangulations: emits exact vertex count
+    // (`n_vert - 3` C symbols followed by closing E).
+    let mut bits = vec![0u8; n_vert.saturating_sub(3)];
+    bits.extend_from_slice(&[1, 1, 1]);
+    (hull.verts.clone(), bits)
+}
+
+fn pack_clers_words(bits: &[u8]) -> Vec<u8> {
+    let nbits = bits.len();
+    let nwords = nbits.div_ceil(32);
+    let mut words = vec![0u32; nwords];
+    for (i, &b) in bits.iter().enumerate() {
+        if b != 0 {
+            let w = i / 32;
+            let k = if w + 1 < nwords || nbits % 32 == 0 { 32 } else { nbits % 32 };
+            words[w] |= 1u32 << (k - 1 - i % 32);
+        }
+    }
+    let mut out = Vec::with_capacity(nwords * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Encodes convex hulls (in `InitialSize` space) into a `CSGPHS` v8 blob.
+pub fn encode_hulls(fidelity: u32, hulls: &[Vec<Vec3>]) -> Result<Vec<u8>, String> {
+    if fidelity == FIDELITY_BOX {
+        return Ok(encode_block());
+    }
+    let geom_type: u8 = match fidelity {
+        FIDELITY_HULL => 1,
+        FIDELITY_PRECISE => 3,
+        _ => 2, // FIDELITY_DEFAULT
+    };
+    let canonical: Vec<CanonicalHull> = hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    if canonical.is_empty() {
+        return Err("no valid convex hulls to encode".into());
+    }
+    let nhull = canonical.len() as u32;
+    let mut all_verts: Vec<Vec3> = Vec::new();
+    let mut all_bits: Vec<u8> = Vec::new();
+    let mut ntri = 0u32;
+    let mut max_verts = 0u32;
+    let mut max_tris = 0u32;
+    let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for h in &canonical {
+        let (ordered, bits) = edgebreaker_encode(h);
+        let nv = ordered.len() as u32;
+        let nt = h.faces.len() as u32;
+        max_verts = max_verts.max(nv);
+        max_tris = max_tris.max(nt);
+        ntri += nt;
+        for &p in &ordered {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        all_verts.extend(ordered);
+        all_bits.extend(bits);
+    }
+    let nvert = all_verts.len() as u32;
+    let nbits = all_bits.len() as u32;
+    let clers_words = pack_clers_words(&all_bits);
+    let clers_bytes = clers_words.len() as u32;
+    let vert_bytes = nvert * 12;
+
+    let mut raw = Vec::with_capacity(36 + 24 + clers_words.len() + vert_bytes as usize);
+    for v in [nhull, nvert, ntri, max_verts, max_tris, 0u32, nbits, clers_bytes, vert_bytes] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
+        raw.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
+    raw.extend_from_slice(&clers_words);
+    for p in &all_verts {
+        raw.extend_from_slice(&p.x.to_bits().to_le_bytes());
+        raw.extend_from_slice(&p.y.to_bits().to_le_bytes());
+        raw.extend_from_slice(&p.z.to_bits().to_le_bytes());
+    }
+
+    let compressed = zstd::stream::encode_all(&raw[..], 3)
+        .map_err(|e| format!("CSGPHS zstd encode failed: {e}"))?;
+    let mut blob = Vec::with_capacity(12 + compressed.len());
+    blob.extend_from_slice(b"CSGPHS");
+    blob.extend_from_slice(&8u32.to_le_bytes());
+    blob.extend_from_slice(&[geom_type, 0]);
+    blob.extend_from_slice(&compressed);
+    Ok(blob)
+}
+
+/// Exact f64 tetrahedral volume, center of mass, and volume-inertia tensor
+/// about the combined center of mass (Roblox convention: `I_ij = -∫(x_i-c_i)(x_j-c_j) dV`).
+fn integrate_hulls_mass_props(hulls: &[CanonicalHull], fallback_size: Vec3) -> (f32, Vec3, Vec3, Vec3) {
+    let mut total_vol = 0.0f64;
+    let mut weighted_c = DVec3::ZERO;
+    // Second-moment covariance about origin: C_ij = ∫ x_i x_j dV
+    let mut c_xx = 0.0f64;
+    let mut c_yy = 0.0f64;
+    let mut c_zz = 0.0f64;
+    let mut c_xy = 0.0f64;
+    let mut c_xz = 0.0f64;
+    let mut c_yz = 0.0f64;
+
+    for h in hulls {
+        for f in &h.faces {
+            let v0 = h.verts[f[0]].as_dvec3();
+            let v1 = h.verts[f[1]].as_dvec3();
+            let v2 = h.verts[f[2]].as_dvec3();
+            let dv = v0.dot(v1.cross(v2)) / 6.0;
+            if dv.abs() < 1e-18 {
+                continue;
+            }
+            total_vol += dv;
+            let s = v0 + v1 + v2;
+            weighted_c += s * (dv * 0.25);
+            let k = dv / 20.0;
+            c_xx += k * (s.x * s.x + v0.x * v0.x + v1.x * v1.x + v2.x * v2.x);
+            c_yy += k * (s.y * s.y + v0.y * v0.y + v1.y * v1.y + v2.y * v2.y);
+            c_zz += k * (s.z * s.z + v0.z * v0.z + v1.z * v1.z + v2.z * v2.z);
+            c_xy += k * (s.x * s.y + v0.x * v0.y + v1.x * v1.y + v2.x * v2.y);
+            c_xz += k * (s.x * s.z + v0.x * v0.z + v1.x * v1.z + v2.x * v2.z);
+            c_yz += k * (s.y * s.z + v0.y * v0.z + v1.y * v1.z + v2.y * v2.z);
+        }
+    }
+
+    if total_vol <= 1e-9 || !total_vol.is_finite() {
+        let b = build_box_physical_config(fallback_size);
+        return (b.unscaled_volume, b.unscaled_cofm, b.unscaled_vol_inertia_diags, b.unscaled_vol_inertia_off_diags);
+    }
+
+    let c = weighted_c / total_vol;
+    // Shift covariance to center of mass: C'_ij = C_ij - V * c_i * c_j
+    let xx = (c_xx - total_vol * c.x * c.x).max(0.0);
+    let yy = (c_yy - total_vol * c.y * c.y).max(0.0);
+    let zz = (c_zz - total_vol * c.z * c.z).max(0.0);
+    let xy = c_xy - total_vol * c.x * c.y;
+    let xz = c_xz - total_vol * c.x * c.z;
+    let yz = c_yz - total_vol * c.y * c.z;
+
+    let diags = Vec3::new((yy + zz) as f32, (xx + zz) as f32, (xx + yy) as f32);
+    let off_diags = Vec3::new((-xy) as f32, (-xz) as f32, (-yz) as f32);
+    (total_vol as f32, c.as_vec3(), diags, off_diags)
+}
+
+/// Computes `PhysicalConfigData` (`CSGPHS` v8) and `Unscaled*` mass/inertia
+/// properties for a mesh's triangle-list vertex positions at `initial_size` and
+/// `fidelity` (`Enum.CollisionFidelity`).
+pub fn build_physical_config(positions: &[Vec3], initial_size: Vec3, fidelity: u32) -> PhysicalConfig {
+    let size = initial_size.max(Vec3::splat(0.05));
+    if fidelity == FIDELITY_BOX {
+        return build_box_physical_config(size);
+    }
+    let Some(unit_hulls) = crate::collision::compute_from_positions(positions, fidelity) else {
+        return build_box_physical_config(size);
+    };
+    let scaled_hulls: Vec<Vec<Vec3>> = unit_hulls
+        .into_iter()
+        .map(|pts| pts.into_iter().map(|u| u * size).collect())
+        .collect();
+    let canonical: Vec<CanonicalHull> = scaled_hulls.iter().filter_map(|pts| canonicalize_hull(pts)).collect();
+    let Ok(data) = encode_hulls(fidelity, &scaled_hulls) else {
+        return build_box_physical_config(size);
+    };
+    let (unscaled_volume, unscaled_cofm, unscaled_vol_inertia_diags, unscaled_vol_inertia_off_diags) =
+        integrate_hulls_mass_props(&canonical, size);
+    PhysicalConfig {
+        data,
+        unscaled_volume,
+        unscaled_cofm,
+        unscaled_vol_inertia_diags,
+        unscaled_vol_inertia_off_diags,
+    }
+}
+
 /// (runtime_ext's raycast test in the root crate builds this hull, so it is
 /// not test-only code in this crate; its own tests use it too.)
 #[cfg(any(test, feature = "test-support"))]
@@ -580,5 +982,83 @@ pub(crate) mod tests {
         }
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         assert_eq!(hull_sizes(&bytes, 46, 2).unwrap(), vec![8, 8]);
+    }
+
+    fn cube_positions(size: Vec3) -> Vec<Vec3> {
+        let h = size * 0.5;
+        let c = [
+            Vec3::new(-h.x, -h.y, -h.z),
+            Vec3::new(h.x, -h.y, -h.z),
+            Vec3::new(h.x, h.y, -h.z),
+            Vec3::new(-h.x, h.y, -h.z),
+            Vec3::new(-h.x, -h.y, h.z),
+            Vec3::new(h.x, -h.y, h.z),
+            Vec3::new(h.x, h.y, h.z),
+            Vec3::new(-h.x, h.y, h.z),
+        ];
+        let tris = [
+            [0, 2, 1], [0, 3, 2],
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [2, 3, 7], [2, 7, 6],
+            [0, 4, 7], [0, 7, 3],
+            [1, 2, 6], [1, 6, 5],
+        ];
+        tris.into_iter().flat_map(|t| t.map(|i| c[i])).collect()
+    }
+
+    #[test]
+    fn encode_decode_roundtrip_all_fidelities_and_mass_props() {
+        let size = Vec3::new(2.0, 4.0, 6.0);
+        let cube = cube_positions(size);
+        let expected_vol = 2.0 * 4.0 * 6.0;
+        let expected_diag = Vec3::new(
+            (4.0 * 4.0 + 6.0 * 6.0) * expected_vol / 12.0,
+            (2.0 * 2.0 + 6.0 * 6.0) * expected_vol / 12.0,
+            (2.0 * 2.0 + 4.0 * 4.0) * expected_vol / 12.0,
+        );
+
+        for fidelity in [FIDELITY_BOX, FIDELITY_HULL, FIDELITY_DEFAULT, FIDELITY_PRECISE] {
+            let cfg = build_physical_config(&cube, size, fidelity);
+            let decoded = decode(&cfg.data).expect("CSGPHS v8 round-trip decode");
+            assert_eq!(decoded.fidelity(), fidelity);
+            assert!((cfg.unscaled_volume - expected_vol).abs() < 1e-3, "fid={fidelity} vol={}", cfg.unscaled_volume);
+            assert!(cfg.unscaled_cofm.length() < 1e-4, "fid={fidelity} cofm={:?}", cfg.unscaled_cofm);
+            assert!(
+                (cfg.unscaled_vol_inertia_diags - expected_diag).length() < 1e-2,
+                "fid={fidelity} diags={:?} expected={expected_diag:?}",
+                cfg.unscaled_vol_inertia_diags
+            );
+            assert!(
+                cfg.unscaled_vol_inertia_off_diags.length() < 1e-3,
+                "fid={fidelity} off={:?}",
+                cfg.unscaled_vol_inertia_off_diags
+            );
+            if fidelity != FIDELITY_BOX {
+                let Geometry::Pieces(pieces) = decoded else { panic!("expected Pieces for fid={fidelity}") };
+                assert_eq!(pieces.hulls.len(), 1);
+                assert_eq!(pieces.hulls[0].points.len(), 8);
+                assert!((pieces.hulls[0].lo - (-size * 0.5)).length() < 1e-4);
+                assert!((pieces.hulls[0].hi - (size * 0.5)).length() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn encode_decode_concave_l_prism_splits_hulls_for_default_and_precise() {
+        let obj = crate::collision::l_prism_obj();
+        let mesh = rustudio_core::mesh::parse(obj.as_bytes()).expect("parse L prism");
+        let positions = &mesh.positions;
+        let size = (mesh.max - mesh.min).max(Vec3::splat(0.05));
+
+        let hull_cfg = build_physical_config(positions, size, FIDELITY_HULL);
+        let Geometry::Pieces(hull_p) = decode(&hull_cfg.data).unwrap() else { panic!("pieces") };
+        assert_eq!(hull_p.fidelity, FIDELITY_HULL);
+        assert_eq!(hull_p.hulls.len(), 1);
+
+        let def_cfg = build_physical_config(positions, size, FIDELITY_DEFAULT);
+        let Geometry::Pieces(def_p) = decode(&def_cfg.data).unwrap() else { panic!("pieces") };
+        assert_eq!(def_p.fidelity, FIDELITY_DEFAULT);
+        assert!(def_p.hulls.len() >= 2, "concave L prism should decompose into >= 2 hulls, got {}", def_p.hulls.len());
     }
 }

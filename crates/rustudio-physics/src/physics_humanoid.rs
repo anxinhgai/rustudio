@@ -33,6 +33,9 @@ pub struct HumPart {
     /// The part's mass, centre and inertia in the collider's frame. The
     /// collider itself is massless: see `humanoid_rest_mass`.
     mp: rp::MassProperties,
+    /// Part box dimensions (clamped ≥ 0.05) and true volume for water buoyancy/drag.
+    size: Vec3,
+    volume: f32,
 }
 
 /// The controller's per-step half and what it needs between frames.
@@ -48,9 +51,6 @@ pub struct HumCtl {
     /// The timestep arbiter's level: 1 = a solve every 240 Hz
     /// tick, 2 = every 2nd.
     pub level: u8,
-    /// Swimming: the velocity the measured swim law holds (no water
-    /// buoyancy in this physics; play_humanoid.rs).
-    pub swim: Option<Vec3>,
 }
 
 pub struct HumBody {
@@ -752,7 +752,9 @@ impl Physics {
             }
             self.register_collider(c, *r);
             self.hums.of_part.insert(*r, model);
-            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp });
+            let size = sig.size.max(Vec3::splat(0.05));
+            let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
+            list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
         }
         let total = list
             .iter()
@@ -1259,6 +1261,20 @@ impl Physics {
         match self.hums.by_model.get(&model)?.shown {
             Some(s) => Some(s),
             None => self.humanoid_root_now(model),
+        }
+    }
+
+    /// `humanoid_root` as it is drawn and published: between two solves of
+    /// the assembly's level, the pose that far along its last solve (Roblox's
+    /// interpolateAfterPhysics; solver `shown_pose`). The body steps on from
+    /// `humanoid_root`.
+    pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
+        let (xf, v, w) = self.humanoid_root(model)?;
+        let body = self.hums.by_model.get(&model)?.body;
+        let rot = glam::Quat::from_mat3(&xf.rot).normalize();
+        match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
+            Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
+            None => Some((xf, v, w)),
         }
     }
 
@@ -2324,6 +2340,7 @@ impl Physics {
             fext: fx + Vec3::new(0.0, -mass * self.gravity, 0.0),
             text: tx,
             hrp_up: hrp_xf.rot.y_axis,
+            hrp_back: hrp_xf.rot.z_axis,
             hrp_y: hrp_xf.pos.y,
             gravity: self.gravity,
             contacts: if force && h.ctl.as_ref().is_some_and(|ctl| ctl.hum.needs_force_contacts(xf.pos.y)) {
@@ -2332,6 +2349,135 @@ impl Physics {
                 Vec::new()
             },
         })
+    }
+
+    /// Terrain water buoyancy and viscosity drag on a character assembly's
+    /// collidable parts, matching Studio's 8-octant box buoyancy model:
+    /// - each collidable (`!is_sensor`) part splits into 8 octants at ±0.25·size;
+    /// - buoyant force per octant = (volume · WATER_DENSITY · g / 8) · submerge;
+    /// - leading-face linear drag per octant = −(0.02 · 4560 / 8) · (0.25 · face_area) · v_local · submerge
+    ///   (summing over 4 leading octants per axis to −11.4 · face_area · v_local).
+    fn humanoid_buoyancy(&self, model: Ref, dt_step: f32) -> (Vec3, Vec3) {
+        const WATER_VISCOSITY: f32 = 0.02;
+        const WATER_DRAG_SCALE: f32 = 4560.0;
+        const DRAG_OCT_K: f32 = -(WATER_VISCOSITY * WATER_DRAG_SCALE / 8.0) * 0.25;
+
+        let Some((t_lo, t_hi)) = self.terrain_bounds else { return (Vec3::ZERO, Vec3::ZERO) };
+        if self.voxels.is_none() || self.gravity.abs() < 1e-6 {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
+        if hb.anchored || hb.seat.is_some() {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let Some(b) = self.world.bodies.get(hb.body) else { return (Vec3::ZERO, Vec3::ZERO) };
+        if !b.is_dynamic() {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let body_pose = *b.position();
+        let com = gv(b.center_of_mass());
+        let v_com = gv(b.linvel());
+        let w = gv(b.angvel());
+        let mass = b.mass();
+        let g = self.gravity;
+        let rho_w = mech::WATER_DENSITY;
+
+        let mut f_buoy = Vec3::ZERO;
+        let mut t_buoy = Vec3::ZERO;
+        let mut f_drag = Vec3::ZERO;
+        let mut t_drag = Vec3::ZERO;
+        let mut any_sub = false;
+
+        for hp in &hb.parts {
+            if hp.volume <= 0.0 {
+                continue;
+            }
+            let Some(c) = self.world.colliders.get(hp.collider) else { continue };
+            if c.is_sensor() {
+                continue;
+            }
+            let p_xf = match c.position_wrt_parent() {
+                Some(local) => xform(&(body_pose * *local * hp.offset.inverse())),
+                None => xform(&(*c.position() * hp.offset.inverse())),
+            };
+            let rot = p_xf.rot;
+            let half = hp.size * 0.5;
+            let ext = Vec3::new(
+                rot.x_axis.x.abs() * half.x + rot.y_axis.x.abs() * half.y + rot.z_axis.x.abs() * half.z,
+                rot.x_axis.y.abs() * half.x + rot.y_axis.y.abs() * half.y + rot.z_axis.y.abs() * half.z,
+                rot.x_axis.z.abs() * half.x + rot.y_axis.z.abs() * half.y + rot.z_axis.z.abs() * half.z,
+            );
+            let lo = p_xf.pos - ext;
+            let hi = p_xf.pos + ext;
+            if hi.x < t_lo.x || lo.x > t_hi.x || hi.y < t_lo.y || lo.y > t_hi.y || hi.z < t_lo.z || lo.z > t_hi.z {
+                continue;
+            }
+
+            let area = Vec3::new(hp.size.y * hp.size.z, hp.size.x * hp.size.z, hp.size.x * hp.size.y);
+            let f_float_oct = hp.volume * rho_w * g / 8.0;
+            let oct_half_h = ext.y * 0.5;
+            let v_part = v_com + w.cross(p_xf.pos - com);
+            let v_local = rot.transpose() * v_part;
+            let has_vel = v_part.length_squared() > 1e-8;
+
+            for ix in [-1.0f32, 1.0] {
+                for iy in [-1.0f32, 1.0] {
+                    for iz in [-1.0f32, 1.0] {
+                        let c_local = Vec3::new(ix * 0.25 * hp.size.x, iy * 0.25 * hp.size.y, iz * 0.25 * hp.size.z);
+                        let p_w = p_xf.pos + rot * c_local;
+                        let sub = self.octant_water_submerge(p_w, oct_half_h);
+                        if sub <= 0.0 {
+                            continue;
+                        }
+                        any_sub = true;
+                        let r = p_w - com;
+                        let fb = Vec3::Y * (f_float_oct * sub);
+                        f_buoy += fb;
+                        t_buoy += r.cross(fb);
+
+                        if has_vel {
+                            let dx = if (v_local.x > 0.0) == (ix > 0.0) { v_local.x * area.x } else { 0.0 };
+                            let dy = if (v_local.y > 0.0) == (iy > 0.0) { v_local.y * area.y } else { 0.0 };
+                            let dz = if (v_local.z > 0.0) == (iz > 0.0) { v_local.z * area.z } else { 0.0 };
+                            let fd = rot * (Vec3::new(dx, dy, dz) * (DRAG_OCT_K * sub));
+                            f_drag += fd;
+                            t_drag += r.cross(fd);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !any_sub {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let dt_safe = dt_step.max(1.0 / 240.0);
+        let max_f_drag = 0.85 * mass * v_com.length() / dt_safe;
+        let f_drag_len = f_drag.length();
+        if f_drag_len > max_f_drag && f_drag_len > 1e-6 {
+            f_drag *= max_f_drag / f_drag_len;
+        }
+        let mp = b.mass_properties().local_mprops;
+        let li = mp.reconstruct_inertia_matrix();
+        let li = Mat3::from_cols(
+            Vec3::new(li.x_axis.x, li.x_axis.y, li.x_axis.z),
+            Vec3::new(li.y_axis.x, li.y_axis.y, li.y_axis.z),
+            Vec3::new(li.z_axis.x, li.z_axis.y, li.z_axis.z),
+        );
+        let rot_b = xform(&body_pose).rot;
+        let inertia = rot_b * li * rot_b.transpose();
+        let max_t_drag = 0.85 * (inertia * w).length() / dt_safe;
+        let t_drag_len = t_drag.length();
+        if t_drag_len > max_t_drag && t_drag_len > 1e-6 {
+            t_drag *= max_t_drag / t_drag_len;
+        }
+        let f_total = f_buoy + f_drag;
+        let t_total = t_buoy + t_drag;
+        if f_total.is_finite() && t_total.is_finite() {
+            (f_total, t_total)
+        } else {
+            (Vec3::ZERO, Vec3::ZERO)
+        }
     }
 
     /// Before each world step: every controlled character's force and
@@ -2376,20 +2522,17 @@ impl Physics {
                 }
                 level = Some(lvl);
             }
-            let Some(body) = self.humanoid_body_input(model, true) else { continue };
-            let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             if let Some(lvl) = level {
+                let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, h * lvl as f32);
+                if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
+                    let e = self.hums.fext.entry(handle).or_default();
+                    e.0 += f_buoy;
+                    e.1 += t_buoy;
+                }
+                let Some(body) = self.humanoid_body_input(model, true) else { continue };
+                let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
                 let Some(ctl) = hb.ctl.as_mut() else { continue };
                 let step = ctl.step;
-                if let Some(v) = ctl.swim {
-                    if let Some(b) = self.world.bodies.get_mut(handle) {
-                        b.set_linvel(rv(v), true);
-                        if b.gravity_scale() != 0.0 {
-                            b.set_gravity_scale(0.0, true);
-                        }
-                    }
-                    continue;
-                }
                 let f = ctl.hum.force(&body, &step, lvl as u32, h);
                 ctl.last = f;
                 if crate::physics::hum_debug() {
@@ -2405,8 +2548,8 @@ impl Physics {
                         let v = gv(b.linvel()) + f.dv;
                         b.set_linvel(rv(v), true);
                     }
-                    b.add_force(rv(f.force), true);
-                    b.add_torque(rv(f.torque), true);
+                    b.add_force(rv(f.force + f_buoy), true);
+                    b.add_torque(rv(f.torque + t_buoy), true);
                     if b.gravity_scale() != 1.0 {
                         b.set_gravity_scale(1.0, true);
                     }
@@ -2481,7 +2624,7 @@ impl Physics {
             // 240 Hz: the solve's tick carries the whole impulse (force and
             // gravity twice) and, afterwards, the second h of motion
             // (`humanoid_solved`). The tick a level rises is such a solve too.
-            let two = lvl == 2 && hb.seat.is_none() && !hb.ctl.as_ref().is_some_and(|c| c.swim.is_some());
+            let two = lvl == 2 && hb.seat.is_none();
             let between = two && !rose && self.steps % 2 != 0;
             hb.span = if between { 0 } else if two { 2 } else { 1 };
             if rose || self.steps % lvl as u64 == 0 {
@@ -2501,18 +2644,18 @@ impl Physics {
             hb.ref_v = self.world.bodies.get(handle).map(|b| (gv(b.linvel()), gv(b.angvel())));
             hb.solve0 = self.world.bodies.get(handle).map(|b| (gv(b.center_of_mass()), quat_of(b.rotation())));
             hb.hits.clear();
+            let scale = if two { 2.0 } else { 1.0 };
+            let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, h * scale);
+            if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
+                let e = self.hums.fext.entry(handle).or_default();
+                e.0 += f_buoy;
+                e.1 += t_buoy;
+            }
+            let Some(body) = self.humanoid_body_input(model, true) else { continue };
+            let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let Some(ctl) = hb.ctl.as_mut() else { continue };
             let step = ctl.step;
-            if let Some(v) = ctl.swim {
-                if let Some(b) = self.world.bodies.get_mut(handle) {
-                    b.set_linvel(rv(v), true);
-                    if b.gravity_scale() != 0.0 {
-                        b.set_gravity_scale(0.0, true);
-                    }
-                }
-                continue;
-            }
-            let (f, scale) = if two { (ctl.hum.force(&body, &step, 2, h), 2.0) } else { (ctl.hum.force(&body, &step, 1, h), 1.0) };
+            let f = if two { ctl.hum.force(&body, &step, 2, h) } else { ctl.hum.force(&body, &step, 1, h) };
             ctl.last = f;
             if crate::physics::hum_debug() {
                 eprintln!(
@@ -2527,8 +2670,8 @@ impl Physics {
                     let v = gv(b.linvel()) + f.dv;
                     b.set_linvel(rv(v), true);
                 }
-                b.add_force(rv(f.force * scale), true);
-                b.add_torque(rv(f.torque * scale), true);
+                b.add_force(rv((f.force + f_buoy) * scale), true);
+                b.add_torque(rv((f.torque + t_buoy) * scale), true);
                 if b.gravity_scale() != scale {
                     b.set_gravity_scale(scale, true);
                 }
@@ -2549,6 +2692,34 @@ impl Physics {
                                 self.pushed.insert(fb);
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Uncontrolled character assemblies still experience terrain water buoyancy.
+        if self.voxels.is_some() && self.terrain_bounds.is_some() {
+            let idle: Vec<(Ref, rp::RigidBodyHandle)> = self
+                .hums
+                .by_model
+                .iter()
+                .filter_map(|(&m, hb)| (hb.ctl.is_none() && !hb.anchored && hb.seat.is_none()).then_some((m, hb.body)))
+                .collect();
+            for (model, handle) in idle {
+                let dt_step = if let Some(sv) = self.studio.as_ref() {
+                    let (lvl, own) = sv.next_solve(handle);
+                    if !own {
+                        continue;
+                    }
+                    h * lvl as f32
+                } else {
+                    h
+                };
+                let (f_buoy, t_buoy) = self.humanoid_buoyancy(model, dt_step);
+                if f_buoy != Vec3::ZERO || t_buoy != Vec3::ZERO {
+                    if let Some(b) = self.world.bodies.get_mut(handle) {
+                        b.add_force(rv(f_buoy), true);
+                        b.add_torque(rv(t_buoy), true);
+                        self.pushed.insert(handle);
                     }
                 }
             }

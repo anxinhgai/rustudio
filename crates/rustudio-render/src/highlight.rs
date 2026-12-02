@@ -338,8 +338,8 @@ impl HighlightPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&one) },
                 ],
             });
-            let val_err = crate::gpu_caps::block_on(val.pop());
-            let oom_err = crate::gpu_caps::block_on(oom.pop());
+            let val_err = crate::gpu_caps::pop_error_scope(val);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom);
             if let Some(err) = oom_err {
                 crate::gpu_health::mark_oom("highlight mask", &err.to_string());
                 return;
@@ -486,6 +486,6 @@ impl HighlightPass {
                 pass.draw(0..3, 0..1);
             }
         }
-        crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder.finish()]);
+        crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder]);
     }
 }

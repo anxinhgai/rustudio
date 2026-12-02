@@ -117,54 +117,36 @@ mod tests {
         game.stop_play(&mut ());
     }
 
-    /// The game's fingers and their gestures reach the worker's client
-    /// (play.rs `__rs_finger_event` / `__rs_touch_gesture`; touch identity,
-    /// play_game.rs "Fingers in Play"), where the PlayerModule's thumbstick
-    /// and camera listen: the presentation collected them in its frame
-    /// (`Input::take`), the worker's step fires UserInputService for them.
-    /// (The presentation never drains them itself: a finger that stayed
-    /// there was fed to the gesture recognizer again every frame.)
+    /// A gameplay step longer than a display frame (a server script busy for
+    /// 8 ms each Heartbeat, past a 144 Hz refresh) is waited for: every
+    /// display shows a new state, none the last one again.
     #[test]
-    fn fingers_reach_the_gameplay_worker() {
-        use rustudio_engine::gui::{TouchOut, TouchState};
+    fn display_waits_for_a_step_longer_than_its_frame() {
         let mut game = Game::new(None);
-        game.start_play_threaded(RunMode::Play, &mut (), false, None);
-        assert!(game.is_playing());
-        assert!(game.run_luau(Side::Client, r#"
-            local uis = game:GetService("UserInputService")
-            local t = { touches = {}, taps = 0 }
-            _G.fingers = t
-            uis.TouchStarted:Connect(function(io, gpe) table.insert(t.touches, "S" .. io.Position.X .. (gpe and "g" or "")) end)
-            uis.TouchMoved:Connect(function(io) table.insert(t.touches, "M" .. io.Delta.X) end)
-            uis.TouchEnded:Connect(function(io) table.insert(t.touches, "E" .. io.Position.X) end)
-            uis.TouchTap:Connect(function(positions) t.taps += 1 end)
-            uis.InputBegan:Connect(function(io) t.last = io.UserInputType end)
-        "#).is_none());
+        let sss = game.doc.find_child(game.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        game.doc.dom.insert(
+            sss,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_name("Slow").with_property(
+                "Source",
+                r#"game:GetService("RunService").Heartbeat:Connect(function()
+                    local t = os.clock()
+                    while os.clock() - t < 0.008 do end
+                end)"#
+                    .to_string(),
+            ),
+        );
+        game.start_play_threaded(RunMode::Run, &mut (), false, None);
         let ctx = egui::Context::default();
-        let sync = |game: &mut Game| {
-            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            game.play_thread.as_ref().unwrap().worker.submit(|_, _| ()).unwrap().recv().unwrap();
-        };
-        sync(&mut game);
-        let finger = |state, x: f32, dx: f32| TouchOut { id: 7, state, x, y: 200.0, dx, dy: 0.0, sunk: false, began_on: Vec::new() };
-        let s = game.play.as_mut().unwrap();
-        s.game.touches.push(finger(TouchState::Begin, 100.0, 0.0));
-        s.game.touches.push(finger(TouchState::Change, 130.0, 30.0));
-        s.game.touch_gestures.push(crate::touch_gestures::Gesture::Tap { positions: vec![(100.0, 200.0)], gpe: false });
-        sync(&mut game);
-        // (taken by the step: nothing left to feed the recognizer twice)
-        assert!(game.play.as_ref().unwrap().game.touches.is_empty());
-        assert_eq!(game.play.as_ref().unwrap().game.touches_fed, 0);
-        game.play.as_mut().unwrap().game.touches.push(finger(TouchState::End, 130.0, 0.0));
-        sync(&mut game);
-        sync(&mut game);
-        let err = game.run_luau(Side::Client, r#"
-            local t = _G.fingers
-            assert(table.concat(t.touches, ",") == "S100,M30,E130", table.concat(t.touches, ","))
-            assert(t.taps == 1, t.taps)
-            assert(t.last == Enum.UserInputType.Touch, tostring(t.last))
-        "#);
-        assert!(err.is_none(), "{err:?}\n{:?}", game.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>());
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
+        }
+        let mut shown = game.play.as_ref().unwrap().time;
+        for frame in 0..12 {
+            game.play_tick(&ctx, 1.0 / 144.0, &mut (), true, false);
+            let now = game.play.as_ref().unwrap().time;
+            assert!(now > shown, "display {frame} showed the last state again ({now} after {shown})");
+            shown = now;
+        }
         game.stop_play(&mut ());
     }
 
@@ -243,30 +225,6 @@ mod tests {
         assert!(find(&game.doc).is_none());
         game.start_play_threaded(RunMode::Run, &mut (), false, None);
         assert!(find(&game.doc).is_none());
-        game.stop_play(&mut ());
-    }
-
-    /// The client's scripts see the view's size from their first line
-    /// (Camera.ViewportSize, GuiService:GetHardwareSafeViewport): the Play
-    /// worker starts from the editor's rect rather than the first frame's
-    /// input (Roblox's PlayerList took a 0x0 view for a small touch screen,
-    /// then opened as a modal over the game).
-    #[test]
-    fn play_worker_starts_with_the_views_size() {
-        let mut game = Game::new(None);
-        game.viewport_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(870.0, 400.0));
-        game.start_play_threaded(RunMode::Play, &mut (), false, None);
-        assert!(game.is_playing());
-        let err = game.run_luau(
-            Side::Client,
-            r#"
-            local v = workspace.CurrentCamera.ViewportSize
-            assert(v.X == 870 and v.Y == 400, "ViewportSize " .. tostring(v))
-            local u = game:GetService("UserInputService")
-            assert(u:GetFocusedTextBox() == nil)
-        "#,
-        );
-        assert_eq!(err, None);
         game.stop_play(&mut ());
     }
 
@@ -510,8 +468,6 @@ struct Presentation {
     cursor_image: Option<String>,
     clickable: bool,
     kicked: Option<String>,
-    /// The session's close (Stop) finished.
-    close_done: bool,
     flashes: Vec<Flash>,
     /// Roblox's CoreScripts started on the worker's client (Escape and the
     /// Play chrome then belong to them, not rustudio's own menu).
@@ -597,11 +553,6 @@ struct Input {
     leave: bool,
     key_taps: Vec<(egui::Key, bool)>,
     active: bool,
-    /// The game's fingers and their gestures (touch screens: play_game.rs
-    /// "Fingers in Play"); the presentation's GUI had them first, the
-    /// worker's scripts get them (play.rs `__rs_finger_event`).
-    touches: Vec<rustudio_engine::gui::TouchOut>,
-    touch_gestures: Vec<crate::touch_gestures::Gesture>,
     edits: EditorEdits,
 }
 
@@ -611,7 +562,6 @@ impl Input {
         let p = &mut s.game;
         let gui_layout = std::mem::take(&mut p.gui_layout_changed)
             .then(|| std::mem::take(&mut p.gui_layout));
-        p.touches_fed = 0;
         Self {
             keyboard,
             phys: game.phys.clone(),
@@ -639,8 +589,6 @@ impl Input {
             leave: std::mem::take(&mut p.leave_request),
             key_taps: std::mem::take(&mut p.key_taps),
             active: std::mem::take(&mut p.input_active),
-            touches: std::mem::take(&mut p.touches),
-            touch_gestures: std::mem::take(&mut p.touch_gestures),
             edits,
         }
     }
@@ -687,11 +635,9 @@ impl Input {
             p.reset_request |= self.reset;
             p.leave_request |= self.leave;
             p.key_taps.extend(self.key_taps);
-            if self.active || !self.touches.is_empty() {
+            if self.active {
                 p.last_activity = s.time;
             }
-            p.touches.extend(self.touches);
-            p.touch_gestures.extend(self.touch_gestures);
         }
 
         self.keyboard
@@ -860,15 +806,10 @@ impl Publication {
                 cursor_image: s.cursor_image.clone(),
                 clickable: s.game.clickable,
                 kicked: s.game.kicked.clone(),
-                close_done: s.close_done,
                 core_scripts_active: s.game.core_scripts_active,
                 flashes: s.game.flashes.clone(),
             })
         };
-        if let PublishedFrame::Updated(p) = &frame {
-            let (replaces, serial) = (p.snapshot.replaces_document(), p.snapshot.serial());
-            memory_log(game, replaces, serial);
-        }
         Self {
             frame,
             log: std::mem::take(&mut game.log),
@@ -904,7 +845,6 @@ impl Publication {
         }
         let _ = game.doc.marks_for(Reader::RenderSnapshot);
         if let Some(publish) = self.publish_ui {
-            let _u = rustudio_core::bench::scope("pub_ui");
             publish();
         }
         let s = game.play.as_mut().expect("Play presentation retained");
@@ -915,7 +855,6 @@ impl Publication {
         s.cursor_image = frame.cursor_image;
         s.game.clickable = frame.clickable;
         s.game.kicked = frame.kicked;
-        s.close_done = frame.close_done;
         s.game.core_scripts_active = frame.core_scripts_active;
         s.game.flashes = frame.flashes;
         s.presentation = Some(frame.view);
@@ -924,62 +863,6 @@ impl Publication {
             host.document_changed(&game.doc);
         }
     }
-}
-
-/// The worker's memory, in the log while a Play runs on a phone (or with
-/// `RUSTUDIO_MEMORY_LOG=1` anywhere): every [`MEMORY_LOG_EVERY`] the two
-/// Lua heaps and the two DataModels' sizes, and every publication that
-/// replaces the viewport's whole document rather than sending a delta
-/// (the first ten, then every hundredth: one a frame would mean the
-/// viewport rebuilding its scene each frame — the lag and the memory
-/// growth a 2026-11-24 report showed after a switch to the client view,
-/// 7.2 GB resident before the GPU gave out). `adb logcat -s rustudio`
-/// then says where the memory went: a Lua heap, a DataModel, or the
-/// renderer (src/android/memory.rs has the renderer's share).
-const MEMORY_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
-
-fn memory_log_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("RUSTUDIO_MEMORY_LOG").as_deref() {
-        Ok("0") => false,
-        Ok(_) => true,
-        Err(_) => cfg!(target_os = "android"),
-    })
-}
-
-fn memory_log(game: &mut Game, replaces: bool, serial: u64) {
-    if !memory_log_on() {
-        return;
-    }
-    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    static REPLACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if replaces {
-        let n = REPLACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n <= 10 || n % 100 == 0 {
-            log::info!(
-                "memory: play publication {serial} replaces the viewport's document ({} instances; full snapshot #{n})",
-                game.doc.dom.descendants().count()
-            );
-        }
-    }
-    let now = std::time::Instant::now();
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if last.is_some_and(|t| now.duration_since(t) < MEMORY_LOG_EVERY) {
-        return;
-    }
-    *last = Some(now);
-    drop(last);
-    let showing = game.play.as_ref().map(|s| s.showing);
-    let shown = game.doc.dom.descendants().count();
-    let other = game.play.as_ref().and_then(|s| s.other_doc_instances());
-    let mut heap = |side: Side| game.with_play_side(side, |rt, _, _| rt.lua.used_memory() >> 20).unwrap_or(0);
-    let (server_mb, client_mb) = (heap(Side::Server), heap(Side::Client));
-    log::info!(
-        "memory: play worker: Lua server {server_mb} MB, client {client_mb} MB; {} DataModel {shown} instances{}; {} full snapshots",
-        showing.map_or("shown", |s| s.label()),
-        other.map_or(String::new(), |n| format!(", the other {n}")),
-        REPLACES.load(std::sync::atomic::Ordering::Relaxed)
-    );
 }
 
 impl Game {
@@ -1006,15 +889,7 @@ impl Game {
                 self.push_log(level, text);
             }
         }
-        // The worker's document: Play's server copy, made here once (as
-        // `start_play` would: fresh refs, root "Game"). A teleport plays its
-        // own destination, and the worker copies that as before.
-        let teleporting = self.teleport_to.is_some();
-        let mut doc = if teleporting {
-            Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone())
-        } else {
-            self.doc.clone_for_play(self.doc.title.clone())
-        };
+        let mut doc = Document::from_play_dom(self.doc.dom.clone(), self.doc.title.clone());
         doc.kind = self.doc.kind;
         doc.path.clone_from(&self.doc.path);
         doc.cloud.clone_from(&self.doc.cloud);
@@ -1036,7 +911,6 @@ impl Game {
 
         let worker = match PlayWorker::spawn(host.play_worker_host(), move |game, worker_host| {
             game.doc = doc;
-            game.doc_is_play_copy = !teleporting;
             game.teleport_to = teleport;
             game.cam = cam;
             game.account = account;
@@ -1099,8 +973,15 @@ impl Game {
         let textbox_edit = self.play.as_ref().is_some_and(|play| {
             play.game.gui_events.iter().any(|event| matches!(event, GuiEvent::TextBoxUpdate { .. }))
         });
-        // A fixed-step replay also joins every preceding step.
-        match threaded.receive(self, host, textbox_edit || has_editor_edits || self.fixed_dt.is_some()) {
+        // A fixed-step replay also joins every preceding step. Otherwise the
+        // display waits for the step in flight, as a Roblox frame draws what
+        // its DataModel step left. Polling showed the last state again whenever
+        // a step ran past a refresh (a 144 Hz display's 6.9 ms), and the
+        // deferred step then simulated two frames at once, which made the next
+        // step slower still. A step past the budget shows the last frame.
+        let budget = std::time::Duration::from_secs_f32(rustudio_core::mech::PLAY_STEP_WAIT_MS / 1000.0);
+        let join = if textbox_edit || has_editor_edits || self.fixed_dt.is_some() { Join::Block } else { Join::Upto(budget) };
+        match threaded.receive(self, host, join) {
             Receive::Available => {}
             Receive::Pending => {
                 threaded.deferred_dt = (threaded.deferred_dt + dt).min(rustudio_core::mech::MAX_FRAME_DT);
@@ -1116,17 +997,19 @@ impl Game {
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");
         let pending = threaded.worker.submit(move |game, worker_host| {
+            let started = std::time::Instant::now();
             let updated = {
                 let _tick = rustudio_core::bench::scope("gameplay_step");
                 game.poll_assets();
                 let keyboard = input.apply(game);
-                let updated = game.step_play(dt, worker_host, &keyboard, true);
-                game.update_close_state();
-                updated
+                game.step_play(dt, worker_host, &keyboard, true)
             };
             let _capture = rustudio_core::bench::scope("gameplay_capture");
             let ui = updated.then(|| worker_host.hooks.capture_play_ui(game)).flatten();
             let frame = Publication::capture(game, &mut source, worker_host.end_test.take(), updated, ui);
+            if rustudio_core::motion_trace::on() {
+                rustudio_core::motion_trace::record('W', format_args!("{:.3} {dt:.6} {}", started.elapsed().as_secs_f64() * 1000.0, u8::from(updated)));
+            }
             drop(_capture);
             (frame, source)
         });
@@ -1136,7 +1019,7 @@ impl Game {
                 // InputBegan was delivered while the last viewport drew.
                 // Give the following RenderStepped's pose and camera the
                 // next presentation slot instead of queueing it one deeper.
-                if !wait_for_publication || matches!(threaded.receive(self, host, true), Receive::Available) {
+                if !wait_for_publication || matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
                     self.play_thread = Some(threaded);
                 }
             }
@@ -1181,6 +1064,13 @@ impl Game {
     }
 }
 
+/// How long `ThreadedPlay::receive` waits for the step in flight.
+#[derive(Clone, Copy)]
+enum Join {
+    Block,
+    Upto(std::time::Duration),
+}
+
 enum Receive {
     Available,
     Pending,
@@ -1197,18 +1087,21 @@ impl ThreadedPlay {
         }
     }
 
-    fn receive(&mut self, main: &mut Game, host: &mut dyn GameHost, wait: bool) -> Receive {
+    fn receive(&mut self, main: &mut Game, host: &mut dyn GameHost, wait: Join) -> Receive {
         if let Some(pending) = self.pending.as_ref() {
-            let result = if wait {
-                let _join = rustudio_core::bench::scope("gameplay_publish_wait");
-                pending.recv().ok()
-            } else {
-                match pending.try_recv() {
+            let _join = rustudio_core::bench::scope("gameplay_publish_wait");
+            let result = match wait {
+                Join::Block => pending.recv().ok(),
+                Join::Upto(budget) => match pending.recv_timeout(budget) {
                     Ok(frame) => Some(frame),
-                    Err(mpsc::TryRecvError::Empty) => return Receive::Pending,
-                    Err(mpsc::TryRecvError::Disconnected) => None,
-                }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        rustudio_core::bench::add("gameplay_wait_timeouts", 0.0, 1);
+                        return Receive::Pending;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => None,
+                },
             };
+            drop(_join);
             self.pending = None;
             let Some((frame, source)) = result else {
                 main.error("Play worker stopped before publishing its frame");
@@ -1227,7 +1120,7 @@ impl Game {
     pub(super) fn show_worker_side(&mut self, side: Side, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
         threaded.queue_edits(EditorEdits::take(self));
-        if !matches!(threaded.receive(self, host, true), Receive::Available) {
+        if !matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             return;
         }
         let edits = threaded.queued_edits.take().expect("edits scanned before side change");
@@ -1243,7 +1136,7 @@ impl Game {
             return;
         };
         threaded.pending = Some(reply);
-        if matches!(threaded.receive(self, host, true), Receive::Available) {
+        if matches!(threaded.receive(self, host, Join::Block), Receive::Available) {
             self.play_thread = Some(threaded);
         }
     }
@@ -1287,21 +1180,6 @@ impl Game {
 }
 
 impl Game {
-    /// Begins the close (Stop) on the gameplay worker, where the runtimes are.
-    pub(super) fn begin_close_worker(&mut self) {
-        let Some(t) = self.play_thread.as_mut() else { return };
-        if let Ok(Ok(logs)) = t
-            .worker
-            .submit(|game, worker_host| {
-                game.begin_close(worker_host);
-                std::mem::take(&mut game.log)
-            })
-            .map(|reply| reply.recv())
-        {
-            self.append_play_output(logs);
-        }
-    }
-
     pub(super) fn stop_play_worker(&mut self) {
         let Some(worker) = self.play_thread.take() else { return };
         if let Some(Ok((publication, _))) = worker.pending.map(|reply| reply.recv()) {
@@ -1310,7 +1188,7 @@ impl Game {
         let quiet = self.quiet_stop;
         if let Ok(Ok(logs)) = worker.worker.submit(move |game, worker_host| {
             game.quiet_stop = quiet;
-            game.stop_play_now(worker_host);
+            game.stop_play(worker_host);
             std::mem::take(&mut game.log)
         }).map(|reply| reply.recv()) {
             self.append_play_output(logs);

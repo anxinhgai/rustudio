@@ -1,8 +1,8 @@
-//! Studio-matched bidirectional serialization for RusTudio's native
+//! Studio-matched bidirectional serialization for Rustudio's native
 //! `AnimationClipEditor`:
 //! - `KeyframeSequence` <-> `AnimationData`
 //! - `CurveAnimation` <-> `AnimationData` (binary `ValuesAndTimes` wire format
-//!   100% compatible with Roblox Studio & RusTudio's runtime `Animator`)
+//!   100% compatible with Roblox Studio & Rustudio's runtime `Animator`)
 //! - FBX animation import via `rustudio_core::fbx_anim`
 //! - `.rbxm` / `.rbxmx` animation clip export and import via `rbx_binary` / `rbx_xml`
 
@@ -1402,6 +1402,25 @@ pub fn import_fbx_file(
 // 4. `.rbxm` / `.rbxmx` Export & Import
 // ============================================================================
 
+/// Encodes `data` into standalone binary `.rbxm` bytes (`KeyframeSequence` or
+/// `CurveAnimation`) ready for saving or uploading to Roblox.
+pub fn encode_clip_to_rbxm_bytes(
+    data: &AnimationData,
+    rig: Option<&RigCache>,
+) -> Result<Vec<u8>, String> {
+    let mut scratch = Document::new_place();
+    let root = scratch.dom.root_ref();
+    let clip_ref = if data.is_channel_animation() {
+        to_curve_animation(&mut scratch, root, data, rig)
+    } else {
+        to_keyframe_sequence(&mut scratch, root, data, rig)
+    };
+    let mut bytes = Vec::new();
+    rbx_binary::to_writer(&mut bytes, &scratch.dom, &[clip_ref])
+        .map_err(|e| format!("Failed to encode binary model: {e}"))?;
+    Ok(bytes)
+}
+
 /// Exports `data` to a standalone `.rbxm` (binary) or `.rbxmx` (XML) file
 /// without mutating `doc`'s undo stack or tree.
 pub fn export_clip_to_rbxm(
@@ -1410,25 +1429,24 @@ pub fn export_clip_to_rbxm(
     rig: Option<&RigCache>,
     path: &Path,
 ) -> Result<(), String> {
-    let mut scratch = Document::new_place();
-    let root = scratch.dom.root_ref();
-    let clip_ref = if data.is_channel_animation() {
-        to_curve_animation(&mut scratch, root, data, rig)
-    } else {
-        to_keyframe_sequence(&mut scratch, root, data, rig)
-    };
-
     let xml = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx") || e.eq_ignore_ascii_case("rbxlx"));
-    let mut bytes = Vec::new();
-    if xml {
-        rbx_xml::to_writer_default(&mut bytes, &scratch.dom, &[clip_ref])
+    let bytes = if xml {
+        let mut scratch = Document::new_place();
+        let root = scratch.dom.root_ref();
+        let clip_ref = if data.is_channel_animation() {
+            to_curve_animation(&mut scratch, root, data, rig)
+        } else {
+            to_keyframe_sequence(&mut scratch, root, data, rig)
+        };
+        let mut out = Vec::new();
+        rbx_xml::to_writer_default(&mut out, &scratch.dom, &[clip_ref])
             .map_err(|e| format!("Failed to encode XML model: {e}"))?;
+        out
     } else {
-        rbx_binary::to_writer(&mut bytes, &scratch.dom, &[clip_ref])
-            .map_err(|e| format!("Failed to encode binary model: {e}"))?;
-    }
+        encode_clip_to_rbxm_bytes(data, rig)?
+    };
 
     std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }

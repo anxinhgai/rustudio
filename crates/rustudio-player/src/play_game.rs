@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, Pos2, Rect, Stroke};
+use egui::{Color32, Rect, Stroke};
 
 use super::*;
 use rustudio_engine::audio::Audio;
@@ -150,19 +150,6 @@ pub struct GameState {
     pub uis_mouse: Vec<(u8, bool, bool)>,
     /// Mouse-as-touch events (Device Simulator) and their gameProcessedEvent.
     pub touch_input: Vec<(crate::touch::TouchEvent, bool)>,
-    /// The game's fingers since the last client tick (touch identity:
-    /// src/touch_input.rs `Zones::game`; the GUI had them first,
-    /// gui_input.rs `touch_input`), for UserInputService, the bound
-    /// actions and the input action system.
-    pub touches: Vec<rustudio_engine::gui::TouchOut>,
-    /// How many of `touches` the recognizer below has seen (`game_viewport`
-    /// runs every frame; the tick that drains them may come later when the
-    /// gameplay worker still holds the last one).
-    pub touches_fed: usize,
-    /// Their gestures (src/touch_gestures.rs), for UserInputService.
-    pub touch_gestures: Vec<crate::touch_gestures::Gesture>,
-    /// The recognizer behind them.
-    pub gestures: crate::touch_gestures::Gestures,
     /// The in-game menu (Esc) is open: the game gets no keys.
     pub menu_open: bool,
     /// Menu opened (true) / closed (false) since the last client tick
@@ -220,19 +207,6 @@ fn mouse_input_object_for_event(
     began: bool,
     at: Option<(f32, f32)>,
 ) -> mlua::Result<Value> {
-    mouse_input_object_moving(lua, event_name, button, began, at, (0.0, 0.0))
-}
-
-/// The same with the pointer's motion since the last frame (Delta: the
-/// mouse moving over an object, GuiObject.InputChanged).
-fn mouse_input_object_moving(
-    lua: &mlua::Lua,
-    event_name: Option<&str>,
-    button: u8,
-    began: bool,
-    at: Option<(f32, f32)>,
-    delta: (f32, f32),
-) -> mlua::Result<Value> {
     let t = lua.create_table()?;
     let kind = match button {
         1 => "MouseButton1",
@@ -270,35 +244,12 @@ fn mouse_input_object_moving(
     )?;
     t.set(
         "Delta",
-        rustudio_engine::ltypes::LVector3(Vec3::new(delta.0, delta.1, 0.0)).into_value(),
+        rustudio_engine::ltypes::LVector3(Vec3::ZERO).into_value(),
     )?;
     // As a real InputObject (a userdata), like UserInputService's.
     match lua.globals().get::<mlua::Function>("__rs_new_input_object") {
         Ok(f) => f.call(t),
         Err(_) => Ok(Value::Table(t)),
-    }
-}
-
-/// A finger's InputObject (UserInputType.Touch): the same object for the
-/// finger's whole life (`__rs_touch_object`, src/library.luau), with its
-/// state, position and motion written for this event.
-pub fn touch_input_object(
-    lua: &mlua::Lua,
-    id: u64,
-    state: rustudio_engine::gui::TouchState,
-    at: (f32, f32),
-    delta: (f32, f32),
-) -> mlua::Result<Value> {
-    match lua.globals().get::<mlua::Function>("__rs_touch_object") {
-        Ok(f) => f.call((
-            id as f64,
-            state.name(),
-            at.0 as f64,
-            at.1 as f64,
-            delta.0 as f64,
-            delta.1 as f64,
-        )),
-        Err(_) => mouse_input_object(lua, 0, state == rustudio_engine::gui::TouchState::Begin, Some(at)),
     }
 }
 
@@ -337,40 +288,26 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                             x,
                             y,
                         } => mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y))).ok(),
-                        GuiArg::InputMove { x, y, dx, dy } => {
-                            mouse_input_object_moving(lua, Some(name), 0, false, Some((*x, *y)), (*dx, *dy)).ok()
-                        }
-                        GuiArg::Touch { id, state, x, y, dx, dy } => {
-                            touch_input_object(lua, *id, *state, (*x, *y), (*dx, *dy)).ok()
-                        }
-                        GuiArg::Points(pts) => {
-                            let t = lua.create_table().ok()?;
-                            for (i, (x, y)) in pts.iter().enumerate() {
-                                t.set(i + 1, rustudio_engine::ltypes::LVector2(glam::Vec2::new(*x, *y))).ok()?;
-                            }
-                            Some(Value::Table(t))
+                        // (the finger's own InputObject, shared with UserInputService's Touch events)
+                        GuiArg::Touch { id, state, x, y } => {
+                            let st = ["Begin", "Change", "End"][(*state as usize).min(2)];
+                            lua.globals()
+                                .get::<mlua::Function>("__rs_touch_object")
+                                .and_then(|f| f.call::<Value>((*id, st, *x, *y)))
+                                .ok()
                         }
                     })
                     .collect();
                 // A finger landing on a GuiObject: the input action system's
-                // TouchPosition bindings with that UIModifier take it (the
-                // Device Simulator's mouse-as-finger; a touch screen's fingers
-                // reach it through `began_on`, library.luau __rs_finger_event).
+                // TouchPosition bindings with that UIModifier take it.
                 if name == "InputBegan" && args.iter().any(|a| matches!(a, GuiArg::Touch { .. })) {
                     if let (Some(io), Ok(f)) = (vals.first().cloned(), lua.globals().get::<mlua::Function>("__rs_touch_ui")) {
                         let _ = f.call::<()>((rt.inst(r), io));
                     }
                 }
-                let input = args.iter().any(|a| matches!(a, GuiArg::Input { .. } | GuiArg::InputMove { .. } | GuiArg::Touch { .. }));
                 rt.fire(r, name, vals);
                 if matches!(name, "MouseButton1Down" | "MouseButton1Up") {
                     rustudio_engine::runtime::domains::gui_input::ui_button(lua, rt.inst(r), name == "MouseButton1Down");
-                }
-                if input {
-                    // A finger's InputObject is one for its life: its
-                    // handlers run before its next event changes it
-                    // (runtime.rs input_resumption_point).
-                    rt.input_resumption_point();
                 }
                 // UserInputService.TextBoxFocused / TextBoxFocusReleased(textBox)
                 // go with a TextBox's Focused / FocusLost.
@@ -433,8 +370,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 rustudio_engine::runtime::domains::gui_input::check_gui_state(lua, r);
             }
             GuiEvent::Scroll(r, d) => scroll_by(rt, r, d),
-            GuiEvent::ScrollDrag(r, d) => scroll_drag(rt, r, d),
-            GuiEvent::Fling(r, v) => scroll_fling(rt, r, v),
+            GuiEvent::TouchScroll(r, d) => scroll_direct(rt, r, d),
         }
     }
     rt.dispatch();
@@ -451,9 +387,6 @@ struct SmoothScroll {
     /// moved the canvas, which ends the glide.
     written: glam::Vec2,
     acc: f32,
-    /// A flung canvas (a finger left it moving): it keeps `vel` and slows
-    /// down (mech GUI_TOUCH_FLING_DECAY) instead of easing to `target`.
-    fling: bool,
 }
 
 /// The glides of one VM (the game's, or the plugins' edit VM), kept in that
@@ -515,46 +448,26 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     };
     let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
     let mut m = scrolls_mut(&rt.lua);
-    let fresh = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0, fling: false };
+    let fresh = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
     let s = m.0.entry(r).or_insert(fresh);
-    if s.written != cur || s.fling {
-        *s = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0, fling: false };
+    if s.written != cur {
+        *s = SmoothScroll { pos: cur, vel: glam::Vec2::ZERO, target: cur, written: cur, acc: 0.0 };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
 }
 
-/// A finger dragging a ScrollingFrame (gui_input.rs `touch_input`): the
-/// canvas follows it at once, within its range, and any glide or fling
-/// under way ends (a landing finger sends a zero drag for that).
-fn scroll_drag(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
+fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     let Some((cur, max)) = scroll_range(rt, r) else {
         return;
     };
-    // (ScrollingDirection is in the range: the other axis has none)
-    let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
-    let next = (cur + delta).clamp(glam::Vec2::ZERO, max).round();
+    let next = (cur + glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT)
+        .clamp(glam::Vec2::ZERO, max);
     scrolls_mut(&rt.lua).0.remove(&r);
-    if next != cur {
+    if (next - cur).length_squared() > 1e-4 {
         if let Ok(u) = rt.lua.create_userdata(rustudio_engine::ltypes::LVector2(next)) {
             rt.set(r, "CanvasPosition", Value::UserData(u));
         }
     }
-}
-
-/// A finger that left a ScrollingFrame moving: the canvas goes on at the
-/// finger's speed (pixels a second) and slows down each frame
-/// (`step_smooth_scrolls`).
-fn scroll_fling(rt: &rustudio_engine::runtime::Runtime, r: Ref, v: [f32; 2]) {
-    let Some((cur, _)) = scroll_range(rt, r) else {
-        return;
-    };
-    let per_frame = glam::Vec2::new(v[0], v[1]) * mech::GUI_SCROLL_PX_PER_POINT / 60.0;
-    if per_frame.abs().max_element() < 0.5 {
-        return;
-    }
-    scrolls_mut(&rt.lua)
-        .0
-        .insert(r, SmoothScroll { pos: cur, vel: per_frame, target: cur, written: cur, acc: 0.0, fling: true });
 }
 
 /// One frame of the gliding ScrollingFrames (`scroll_by`), in steps of
@@ -586,24 +499,13 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
             let frame = 1.0 / 60.0;
             while s.acc >= frame * 0.999 {
                 s.acc -= frame;
-                if s.fling {
-                    // A flung canvas: on at its speed, slowing down.
-                    s.pos += s.vel;
-                    s.vel *= mech::GUI_TOUCH_FLING_DECAY;
-                } else {
-                    let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
-                    s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
-                    s.pos += s.vel;
-                }
-                // Past an end (the canvas shrank, or the fling reached it):
-                // stop there on that axis.
+                let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
+                s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
+                s.pos += s.vel;
+                // Past an end (the canvas shrank): stop there on that axis.
                 let held = s.pos.clamp(glam::Vec2::ZERO, max);
                 s.vel = glam::Vec2::select(held.cmpne(s.pos), glam::Vec2::ZERO, s.vel);
                 s.pos = held;
-            }
-            if s.fling {
-                // (it stops where it is: the target is wherever it got to)
-                s.target = s.pos.round();
             }
             let done = (s.target - s.pos).abs().max_element() < 0.5 && s.vel.abs().max_element() < 0.5;
             let out = if done { s.target } else { s.pos.round() };
@@ -763,15 +665,7 @@ impl Game {
                 }
             }
         }
-        let kick = self
-            .with_side(Side::Server, |rt, _, _| pc::take_kick(&rt.lua))
-            .flatten()
-            .or_else(|| self.with_side(Side::Client, |rt, _, _| pc::take_kick(&rt.lua)).flatten());
-        // While the session closes the player has already left (Studio's
-        // client closed first): a kick then (a save library ending the
-        // session in PlayerRemoving) has nobody to disconnect.
-        let kick = kick.filter(|_| self.play.as_ref().is_some_and(|s| s.closing.is_none()));
-        if let Some(msg) = kick {
+        if let Some(msg) = pc::take_kick() {
             if let Some(s) = self.play.as_mut() {
                 if s.game.kicked.is_none() {
                     s.game.kicked = Some(msg.clone());
@@ -779,7 +673,22 @@ impl Game {
                     // Studio: the kick logged, CharacterRemoving, then
                     // PlayerRemoving(player, Enum.PlayerExitReason.CreatorKick).
                     self.error(format!("Server Kick Message: {msg}; Metadata:"));
-                    self.player_leaves("CreatorKick");
+                    let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+                    if let Some(m) = model {
+                        self.fire_character_removing(m);
+                    }
+                    let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+                    if let Some(ps) = players {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            let reason = rt
+                                .lua
+                                .load("return Enum.PlayerExitReason.CreatorKick")
+                                .eval::<Value>()
+                                .unwrap_or(Value::Nil);
+                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                            rt.dispatch();
+                        });
+                    }
                 }
             }
         }
@@ -1742,6 +1651,9 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
+        if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+            return Fetch::Ready(b);
+        }
         if let Some(path) = rustudio_core::assets::resolve(id, dir.as_deref()) {
             return match std::fs::read(&path) {
                 Ok(b) => Fetch::Ready(Arc::new(b)),
@@ -2450,34 +2362,14 @@ impl Game {
                 side,
             }
         });
-        // The latest finger is where the game's mouse is while no mouse is
-        // there (touch identity; "Fingers in Play" below).
-        let pointer = pointer.or_else(|| {
-            let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-            let p = self
-                .play
-                .as_ref()
-                .and_then(|s| s.game.touches.last())
-                .map(|t| Pos2::new(rect.min.x + t.x, rect.min.y + t.y + inset))
-                .filter(|p| rect.contains(*p))?;
-            let ray = self.cam.ray(rect, p);
-            Some(Pointer {
-                origin: ray.origin,
-                dir: ray.dir,
-                hit: None,
-                click: None,
-                xy: [p.x - rect.min.x, p.y - rect.min.y],
-                view: [rect.width(), rect.height()],
-                side,
-            })
-        });
         let core_menu = rustudio_engine::gui::share().core_menu_open;
         let over_gui = gui_took || self.gui.pointer_over_sink() || core_menu;
-        let pointer = if threaded {
+        let mut pointer = if threaded {
             pointer
         } else {
             pointer.map(|p| if over_gui { p } else { self.resolve_play_pointer(p) })
         };
+        let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
         if let Some(p) = pointer.filter(|_| !over_gui) {
@@ -2500,55 +2392,6 @@ impl Game {
         }
         let mut buttons = Vec::new();
         let mut uis = Vec::new();
-        // Fingers in Play (touch identity, src/touch_input.rs `Zones::game`):
-        // the GUI had them (viewport.rs, `Gui::touch_input`); here their
-        // gestures (src/touch_gestures.rs) and the world: a tap the GUI
-        // didn't take is a click where it landed (ClickDetectors, the
-        // Mouse's Button1Down / Up, a Tool's Activated, as on Roblox's
-        // phones), and the latest finger is where the game's mouse is
-        // (Mouse.Hit / Target, UserInputService:GetMouseLocation()).
-        let touch_taps: Vec<(f32, f32)> = match self.play.as_mut() {
-            Some(s) if s.game.touches.len() > s.game.touches_fed || s.game.gestures.count() > 0 => {
-                let now = std::time::Instant::now();
-                let mut taps = Vec::new();
-                let touches = std::mem::take(&mut s.game.touches);
-                // (only the fingers since the last frame: the tick drains
-                // them, play.rs / play_worker.rs, and resets `touches_fed`)
-                for t in &touches[s.game.touches_fed.min(touches.len())..] {
-                    for g in s.game.gestures.feed(t, now) {
-                        if let crate::touch_gestures::Gesture::TapInWorld { pos, processed_by_ui: false } = &g {
-                            taps.push(*pos);
-                        }
-                        s.game.touch_gestures.push(g);
-                    }
-                }
-                let ticked = s.game.gestures.tick(now);
-                s.game.touch_gestures.extend(ticked);
-                if touches.len() > s.game.touches_fed {
-                    s.game.last_activity = s.time;
-                }
-                s.game.touches_fed = touches.len();
-                s.game.touches = touches;
-                taps
-            }
-            _ => Vec::new(),
-        };
-        let inset = self.gui.input_inset.unwrap_or(mech::GUI_TOP_INSET);
-        for (x, y) in touch_taps {
-            let p = Pos2::new(rect.min.x + x, rect.min.y + y + inset);
-            if !rect.contains(p) {
-                continue;
-            }
-            // (the tap's part as a mouse click's: through the see-through
-            // parts to a ClickDetector, with the terrain in front counted)
-            let ray = self.cam.ray(rect, p);
-            let hit = self.mouse_pick(side, &ray).map(|(r, t)| (r, ray.at(t)));
-            if let Some((r, at)) = self.click_pick(side, &ray, hit) {
-                clicks.push((r, at, 1));
-            }
-            buttons.push((1, true));
-            buttons.push((1, false));
-        }
         if resp.hovered() {
             ctx.input(|i| {
                 for e in &i.events {
@@ -2638,12 +2481,6 @@ impl Game {
         let painter = ui.painter_at(rect);
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
-        // Touch screens: the movement stick and the jump button
-        // (src/touch_input.rs holds the keys they stand for).
-        if ctx.input(|i| i.has_touch_screen()) {
-            self.fingers.paint(&painter);
-        }
-
         // Explosion flashes.
         let flashes: Vec<(Vec3, f32, f64)> = self
             .play
@@ -2683,8 +2520,6 @@ impl Game {
             let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
             let rects = self.gui.draw_hotbar(&ctx, &painter, &mut self.assets, doc_dir.as_deref(), rect, &info);
             for (n, r) in rects.into_iter().enumerate() {
-                // (fingers landing on a slot stay egui's: src/touch_input.rs)
-                self.fingers.zones.ui.push(r);
                 let click = ui.interact(r, ui.id().with(("slot", n)), egui::Sense::click());
                 if click.clicked() {
                     slots.push(n);
@@ -2696,20 +2531,29 @@ impl Game {
         // LegacyChat) is drawn on the engine GUI path via CoreGui (either real
         // Roblox CoreScripts or the native players_chat_ui.luau fallback).
         if let Some(s) = self.play.as_ref().and_then(|s| s.game.kicked.clone()) {
-            // Its Leave button ends the session, as the menu's Leave does (a
-            // phone has no Stop button or Shift+F5 over a game filling the
-            // screen); a finger landing on it stays egui's (Zones::ui).
-            let leave = draw_kicked(&painter, rect, &s);
-            self.fingers.zones.ui.push(leave);
-            let resp = ui.interact(leave, ui.id().with("kicked_leave"), egui::Sense::click());
-            if let Some(c) = state_overlay(&resp) {
-                painter.rect_filled(leave, 4.0, c);
+            draw_kicked(&painter, rect, &s);
+        }
+        // Handle fallback TopBar Pause Menu / Emotes requests from players_chat_ui.luau
+        let (want_pause_menu, want_emotes) = {
+            let mut sh = rustudio_engine::gui::share();
+            (
+                std::mem::take(&mut sh.toggle_pause_menu_req),
+                std::mem::take(&mut sh.toggle_emotes_req),
+            )
+        };
+        if want_pause_menu {
+            if self.gui.focus.is_some() {
+                self.gui.focus = None;
+                let mut sh = rustudio_engine::gui::share();
+                sh.focus = None;
             }
-            if resp.clicked() {
-                if let Some(s) = self.play.as_mut() {
-                    s.game.leave_request = true;
-                }
+            if let Some(s) = self.play.as_mut() {
+                s.game.chat_open = false;
             }
+            self.android_back();
+        }
+        if want_emotes && self.show_core_gui {
+            crate::emote_wheel::toggle();
         }
         if !core_scripts && self.show_core_gui {
             self.game_menu(ui, rect);
@@ -2717,13 +2561,84 @@ impl Game {
                 self.emote_wheel(ui, rect, &mut slots);
             }
         }
-        // Mouse-as-touch on a simulated phone or tablet: the left button is
-        // a finger (UserInputService's Touch events and gestures), the Mouse
-        // object still hears Button1Down / Up (measured), and there is no
-        // right button, wheel or MouseButton input.
+        // Touch input: on real touchscreens (mobile web / Android), real
+        // multi-touch `egui::Event::Touch` events were already processed in
+        // `draw_view_gui` with per-finger GUI hit-testing. Otherwise fall back
+        // to `TouchEmu` mouse-as-touch for desktop Device Simulator.
         let mut touch_events = Vec::new();
         if self.touch_mode() {
-            if let Some((centre, screen)) = self.touch_frame() {
+            if self.multi_touch_active_frame || self.native_touch_mode() {
+                // Flush any desktop TouchEmu fingers cleanly if switching from
+                // emulated mouse-touch to real multi-touch so no ghost finger
+                // ever remains stuck inside CameraInput.touches.
+                if !self.touch.fingers().is_empty() {
+                    let t = ctx.input(|i| i.time);
+                    if let Some((centre, screen)) = self.touch_frame() {
+                        let flush = self.touch.step(crate::touch::PointerSample {
+                            t,
+                            pos: None,
+                            down: false,
+                            alt: false,
+                            shift: false,
+                            centre,
+                            screen,
+                        });
+                        for e in flush {
+                            let gpe = match &e {
+                                crate::touch::TouchEvent::Ended { id, .. } => {
+                                    self.touch_gpe.remove(id).unwrap_or(false)
+                                }
+                                _ => false,
+                            };
+                            touch_events.push((e, gpe));
+                        }
+                    }
+                    self.touch = Default::default();
+                }
+                touch_events.extend(std::mem::take(&mut self.multi_touch_frame_events));
+                // On real touchscreens (mobile web / Android), replace browser/egui
+                // mouse-compatibility button events with per-finger TouchEvent::Tap so
+                // equipped Tools (Tool.Activated / Mouse.Button1Down) and ClickDetectors
+                // fire reliably on world taps—even while another finger holds the
+                // thumbstick—without triggering on GUI taps or camera drags.
+                buttons.clear();
+                clicks.clear();
+                ray_clicks.clear();
+                if !menu {
+                    for (ev, gpe) in &touch_events {
+                        if *gpe {
+                            continue;
+                        }
+                        if let crate::touch::TouchEvent::Tap { positions } = ev {
+                            if let Some(&gpos) = positions.first() {
+                                let win_pos = self.gui_pos_to_window(gpos);
+                                let ray = self.cam.ray(rect, win_pos);
+                                let mut tap_ptr = Pointer {
+                                    origin: ray.origin,
+                                    dir: ray.dir,
+                                    hit: None,
+                                    click: None,
+                                    xy: self.view_xy(win_pos),
+                                    view: self.script_view_size(),
+                                    side,
+                                };
+                                if !threaded {
+                                    tap_ptr = self.resolve_play_pointer(tap_ptr);
+                                }
+                                if threaded {
+                                    ray_clicks.push((tap_ptr, 1));
+                                } else if let Some((r, at)) = tap_ptr.click {
+                                    clicks.push((r, at, 1));
+                                }
+                                pointer = Some(tap_ptr);
+                                touch_pointer_override = true;
+                            }
+                            buttons.push((1, true));
+                            buttons.push((1, false));
+                        }
+                    }
+                }
+            } else if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
                 let pos = ctx
                     .input(|i| i.pointer.latest_pos())
@@ -2758,8 +2673,9 @@ impl Game {
             }
             uis.clear();
             buttons.retain(|(b, _)| *b == 1);
-        } else if !self.touch.fingers().is_empty() {
+        } else if !self.touch.fingers().is_empty() || self.multi_touch.has_active() {
             self.touch = Default::default();
+            self.multi_touch.clear();
             self.touch_gpe.clear();
         }
         // A click on a console gives it a keyboard and mouse (measured; a
@@ -2777,7 +2693,7 @@ impl Game {
                 s.game.chat_ready_frames += 1;
             }
             if !menu {
-                s.game.input.pointer = if over_gui {
+                s.game.input.pointer = if over_gui && !touch_pointer_override {
                     pointer.map(|mut p| {
                         p.click = None;
                         p
@@ -2812,6 +2728,15 @@ impl Game {
                 .unwrap_or_default();
             (name, texture, Some(tool) == equipped)
         }).collect()
+    }
+
+    pub(crate) fn gui_pos_to_window(&self, gpos: egui::Pos2) -> egui::Pos2 {
+        let vx = gpos.x;
+        let vy = gpos.y + mech::GUI_TOP_INSET;
+        match &self.device {
+            Some(v) => v.to_window(egui::pos2(vx + v.safe.left, vy + v.safe.top)),
+            None => egui::pos2(self.viewport_rect.min.x + vx, self.viewport_rect.min.y + vy),
+        }
     }
 
     pub(crate) fn resolve_play_pointer(&mut self, mut pointer: Pointer) -> Pointer {
@@ -2865,7 +2790,6 @@ impl Game {
         };
         click_see_through(d, part)
     }
-
 
     /// The part under the game's mouse: the shown side's world query, as
     /// workspace:Raycast meets it; the drawn boxes only when that side has no
@@ -2945,10 +2869,7 @@ impl Game {
 }
 
 /// Studio's "Disconnected" dialog after Player:Kick.
-/// Studio's "Disconnected" dialog over a kicked game: the title, the
-/// message and a Leave button at the bottom right (Roblox's ErrorPrompt).
-/// Returns the button's rect (the caller gives it the click).
-fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) -> Rect {
+fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.rect_filled(rect, 0.0, Color32::from_black_alpha(110));
     let body = if msg.is_empty() {
         "You have been kicked by this experience or its moderators.".to_string()
@@ -2956,15 +2877,11 @@ fn draw_kicked(painter: &egui::Painter, rect: Rect, msg: &str) -> Rect {
         format!("You have been kicked by this experience or its moderators. Moderation message:\n\n{msg}")
     };
     let g = painter.layout(body, egui::FontId::proportional(15.0), Color32::from_gray(220), 310.0);
-    let size = egui::vec2(350.0, g.size().y + 116.0);
+    let size = egui::vec2(350.0, g.size().y + 100.0);
     let r = Rect::from_center_size(rect.center(), size);
     painter.rect_filled(r, 8.0, Color32::from_rgb(35, 37, 39));
     painter.text(r.min + egui::vec2(20.0, 18.0), egui::Align2::LEFT_TOP, "Disconnected", egui::FontId::proportional(18.0), Color32::WHITE);
     painter.galley(r.min + egui::vec2(20.0, 50.0), g, Color32::WHITE);
-    let leave = Rect::from_min_size(r.max - egui::vec2(16.0 + 96.0, 14.0 + 36.0), egui::vec2(96.0, 36.0));
-    painter.rect_filled(leave, 4.0, Color32::from_gray(235));
-    painter.text(leave.center(), egui::Align2::CENTER_CENTER, "Leave", egui::FontId::proportional(15.0), Color32::from_rgb(35, 37, 39));
-    leave
 }
 
 impl GameState {
@@ -2972,19 +2889,6 @@ impl GameState {
     /// (play_npc.rs walks it there).
     pub(crate) fn walk_target(&self, humanoid: Ref) -> Option<Vec3> {
         self.walks.get(&humanoid).map(|w| w.target)
-    }
-}
-
-/// IconButton's StateOverlay (UIBlox's dark theme): BackgroundOnPress,
-/// black at 0.3, while the pointer is down on it; BackgroundOnHover, white
-/// at 0.1, while over it; nothing otherwise.
-fn state_overlay(resp: &egui::Response) -> Option<Color32> {
-    if resp.is_pointer_button_down_on() {
-        Some(Color32::from_black_alpha(77))
-    } else if resp.hovered() {
-        Some(Color32::from_white_alpha(26))
-    } else {
-        None
     }
 }
 
@@ -3014,6 +2918,59 @@ mod tool_tests {
         let handle = d.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
         assert_eq!(tool_handle(&d, tool), Some(handle));
         assert_eq!(tool_handle(&d, Ref::new()), None);
+    }
+
+    /// Roblox's Backpack CoreScript (what RUSTUDIO_CORE_SCRIPTS=1 runs)
+    /// equips a hotbar slot with `tool.Parent = Character` from the client.
+    /// In local Play that is the character's equip: Equipped fires on both
+    /// sides and the server's tool is in the character. (The tool only moved
+    /// on the client, and its Equipped / Activated never fired.)
+    #[test]
+    fn a_client_moving_a_tool_into_its_character_equips_it() {
+        use crate::game::Game;
+        use rustudio_engine::runtime::{RunMode, Side};
+        let mut game = Game::new(None);
+        let pack = game.doc.find_child(game.doc.dom.root_ref(), "StarterPack").unwrap();
+        let tool = game.doc.dom.insert(pack, InstanceBuilder::new("Tool").with_name("Gear"));
+        game.doc.dom.insert(tool, InstanceBuilder::new("Part").with_name("Handle"));
+        game.start_play(RunMode::Play, &mut (), false, None);
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 120);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(plr.Character, "no character")
+                local t = plr.Backpack:FindFirstChild("Gear")
+                assert(t, "no Gear in the server's Backpack")
+                t.Equipped:Connect(function() _G.equipped = true end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local plr = game:GetService("Players").LocalPlayer
+                local t = plr.Backpack:FindFirstChild("Gear")
+                assert(t, "no Gear in the client's Backpack")
+                t.Equipped:Connect(function() _G.equipped = true end)
+                t.Parent = plr.Character
+            "#),
+            None
+        );
+        tick(&mut game, 30);
+        assert_eq!(game.run_luau(Side::Client, "assert(_G.equipped, 'no Equipped on the client')"), None);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local plr = game:GetService("Players"):GetPlayers()[1]
+                assert(_G.equipped, "no Equipped on the server")
+                assert(plr.Character:FindFirstChild("Gear"), "the server's tool isn't in the character")
+            "#),
+            None
+        );
     }
 }
 
@@ -3074,89 +3031,5 @@ mod click_tests {
         assert_eq!(click_detector_in(&d, p), Some(det));
         let loose = part(&mut d, ws, 0.0);
         assert_eq!(click_detector_in(&d, loose), None);
-    }
-}
-
-#[cfg(test)]
-mod scroll_tests {
-    use super::*;
-
-    fn canvas_y(rt: &Runtime, r: Ref) -> f32 {
-        match rt.world_mut().unwrap().d().prop(r, "CanvasPosition") {
-            Some(Variant::Vector2(v)) => v.y,
-            _ => 0.0,
-        }
-    }
-
-    /// A finger's drag moves the canvas at once, within the canvas
-    /// (ScrollingDirection decides the axes); a fling keeps it moving and
-    /// slows it down to a stop short of the end, or to the end.
-    #[test]
-    fn a_dragged_canvas_follows_and_a_flung_one_slows_down() {
-        use rbx_dom_weak::types::{UDim, UDim2};
-        let mut d = Document::new_place();
-        let sg = d.find_child(d.dom.root_ref(), "StarterGui").unwrap();
-        let gui = d.dom.insert(sg, InstanceBuilder::new("ScreenGui"));
-        let sf = d.dom.insert(
-            gui,
-            InstanceBuilder::new("ScrollingFrame")
-                .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 1000))),
-        );
-        let rt = Runtime::new().unwrap();
-        rt.enter(World::new(d, RunMode::Run));
-        rt.bind_globals().unwrap();
-        scroll_drag(&rt, sf, [40.0, 30.0]);
-        let pos = match rt.world_mut().unwrap().d().prop(sf, "CanvasPosition") {
-            Some(Variant::Vector2(v)) => (v.x, v.y),
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(pos, (0.0, 30.0), "the canvas has no width to scroll");
-        scroll_drag(&rt, sf, [0.0, -100.0]);
-        assert_eq!(canvas_y(&rt, sf), 0.0, "clamped at the top");
-        scroll_drag(&rt, sf, [0.0, 2000.0]);
-        assert_eq!(canvas_y(&rt, sf), 1000.0, "clamped at the bottom");
-        scroll_drag(&rt, sf, [0.0, -500.0]);
-        assert_eq!(canvas_y(&rt, sf), 500.0);
-
-        // Flung upward at 600 px/s (10 px a frame): it moves, slows and stops.
-        scroll_fling(&rt, sf, [0.0, -600.0]);
-        step_smooth_scrolls(&rt, 1.0 / 60.0);
-        let after_one = canvas_y(&rt, sf);
-        assert!(after_one < 500.0 && after_one >= 489.0, "{after_one}");
-        for _ in 0..600 {
-            step_smooth_scrolls(&rt, 1.0 / 60.0);
-        }
-        let rest = canvas_y(&rt, sf);
-        // 10 px a frame at 0.95 a frame: 190 px by the frame it drops
-        // under half a pixel (59 frames; the whole series would be 200).
-        assert!(rest > 300.0 && rest < 320.0, "{rest}");
-        for _ in 0..10 {
-            step_smooth_scrolls(&rt, 1.0 / 60.0);
-        }
-        assert_eq!(canvas_y(&rt, sf), rest, "stopped");
-
-        // A fling into the end stops there.
-        scroll_fling(&rt, sf, [0.0, -6000.0]);
-        for _ in 0..120 {
-            step_smooth_scrolls(&rt, 1.0 / 60.0);
-        }
-        assert_eq!(canvas_y(&rt, sf), 0.0);
-
-        // A finger landing (a zero drag) ends a fling where it is.
-        scroll_fling(&rt, sf, [0.0, 600.0]);
-        step_smooth_scrolls(&rt, 1.0 / 60.0);
-        let mid = canvas_y(&rt, sf);
-        assert!(mid > 0.0, "{mid}");
-        scroll_drag(&rt, sf, [0.0, 0.0]);
-        for _ in 0..10 {
-            step_smooth_scrolls(&rt, 1.0 / 60.0);
-        }
-        assert_eq!(canvas_y(&rt, sf), mid);
-
-        // ScrollingDirection.X: no vertical range, so a vertical drag only
-        // brings the canvas back to the top (scroll_range's clamp).
-        rt.set(sf, "ScrollingDirection", Value::UserData(rt.lua.create_userdata(LEnumItem::from_name("ScrollingDirection", "X").unwrap()).unwrap()));
-        scroll_drag(&rt, sf, [0.0, 100.0]);
-        assert_eq!(canvas_y(&rt, sf), 0.0);
     }
 }

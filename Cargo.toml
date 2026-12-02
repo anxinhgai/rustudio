@@ -1,13 +1,12 @@
 [workspace]
-# The root package is a member by itself (Cargo adds it); listing it as "."
-# as well makes xbuild refuse the workspace ("Did not expect a [workspace]").
-members = ["crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-android", "crates/rustudio-ios"]
+# The root package is a member by itself; do not list "." (xbuild rejects it).
+members = ["crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-android", "crates/rustudio-ios"]
 resolver = "2"
 
 [workspace.package]
 edition = "2021"
-license = "MIT OR Apache-2.0"
-version = "0.7.0"
+license = "GPL-3.0-only"
+version = "0.8.0"
 
 [package]
 name = "rustudio"
@@ -29,20 +28,20 @@ doctest = false
 [[bin]]
 name = "rustudio"
 path = "src/main.rs"
+[features]
+default = ["desktop"]
+desktop = []
+web-editor = []
 
 [dependencies]
 log = "0.4"
-rustudio-account = { path = "crates/rustudio-account" }
 rustudio-core = { path = "crates/rustudio-core" }
 rustudio-physics = { path = "crates/rustudio-physics" }
 rustudio-render = { path = "crates/rustudio-render" }
 rustudio-engine = { path = "crates/rustudio-engine" }
 rustudio-player = { path = "crates/rustudio-player" }
 rustudio-profiler-ui = { path = "crates/rustudio-profiler-ui" }
-rustudio-net = { path = "crates/rustudio-net" }
-libc = "0.2"
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
-winit = { version = "0.30", default-features = false }
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 egui = "0.36"
 egui-wgpu = "0.36"
 egui_dock = { version = "0.21", features = ["serde"] }
@@ -60,29 +59,43 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-pollster = "0.4"
-mlua = { version = "0.12", features = ["luau"] }
 rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
 draco-core = { version = "2.3", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
-notify = "8"
 glob = "0.3"
 toml = "0.9"
 rustc-hash = "2"
-# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
-ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type). Mozilla's roots too:
-# Android's CA store is one rustls-native-certs can't read (as
-# crates/rustudio-account), which would leave wss:// with no roots.
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-zstd = "0.13"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 blake2 = "0.10"
 blake3 = "1"
-dirs = "6"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
+rustudio-account = { path = "crates/rustudio-account" }
+rustudio-net = { path = "crates/rustudio-net" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libc = "0.2"
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
+winit = { version = "0.30", default-features = false }
+pollster = "0.4"
+mlua = { version = "0.12", features = ["luau"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+notify = "8"
+# services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
+ureq = "3"
+# Mozilla's roots as well as the OS's: Android's CA store is not readable by
+# rustls-native-certs, which would otherwise leave wss:// with no roots.
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+zstd = "0.13"
+dirs = "6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
+mlua = { version = "0.12", features = ["luau"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Blob", "BlobPropertyBag", "CloseEvent", "Crypto", "Document", "DomRect", "Element", "ErrorEvent", "Event", "EventTarget", "HtmlAnchorElement", "HtmlCanvasElement", "HtmlElement", "Location", "MessageEvent", "Storage", "Url", "VisibilityState", "WebSocket", "Window"] }
 
 [profile.dev]
 opt-level = 1
@@ -101,6 +114,11 @@ codegen-units = 1
 [profile.dev.package."*"]
 opt-level = 2
 
+[profile.release-web]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # `cargo build --profile profiling` for perf: release speed with symbols.
 [profile.profiling]
 inherits = "release"
@@ -115,8 +133,8 @@ rfd = "0.15"
 # UIKit / Foundation bridges for the iOS app: clipboard, browser, display
 # info, keyboard insets and motion sensors. Raw Objective-C messaging keeps
 # the wrapper small; the frameworks are linked by tools/ios/build-ipa.sh.
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSNotification", "NSOperation", "NSDictionary", "NSArray", "NSGeometry"] }
+objc2 = { version = "0.6", features = ["exception"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSValue", "NSNotification", "NSOperation", "NSDictionary", "NSArray", "NSGeometry", "NSException"] }
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIScreen", "UIWindow", "UIView", "UIResponder", "UIGeometry"] }
 block2 = "0.6"
 

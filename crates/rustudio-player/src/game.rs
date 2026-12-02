@@ -43,10 +43,6 @@ pub struct Game {
     /// The place the next `start_play` plays instead of the edit document,
     /// and how its player arrives (a teleport).
     pub teleport_to: Option<crate::play_teleport::Teleport>,
-    /// `doc` is already Play's server copy (a play worker's, made by
-    /// `start_play_threaded`): `start_play` takes it as the server DataModel
-    /// instead of copying it again.
-    pub doc_is_play_copy: bool,
     /// The live Team Create (universe, place) the Play session began on.
     pub(crate) play_origin: Option<(u64, u64)>,
     /// Stop without the "■ Stopped" line (a teleport's session change).
@@ -75,6 +71,10 @@ pub struct Game {
     /// finger began over a GUI that took it (gameProcessedEvent).
     pub touch: crate::touch::TouchEmu,
     pub(crate) touch_gpe: HashMap<u32, bool>,
+    /// Native multi-touch tracker for real touchscreens (mobile web / Android).
+    pub multi_touch: crate::touch::MultiTouchTracker,
+    pub(crate) multi_touch_active_frame: bool,
+    pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
     /// A key (or a console's mouse) was used on a device without them.
     pub input_flip: InputFlip,
     /// The modifier keys last frame (LeftAlt, Shift and Ctrl count as keys
@@ -100,7 +100,7 @@ pub struct Game {
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Renderer>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
-    pub(crate) quality_frame_at: Option<(std::time::Instant, bool)>,
+    pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
@@ -108,9 +108,6 @@ pub struct Game {
     pub effects: rustudio_render::effects::Effects,
     /// Loaded MeshPart / SpecialMesh geometry.
     pub meshes: rustudio_core::assets::MeshCache,
-    /// New mesh uploads admitted in this render pass on a phone. Reset by
-    /// `poll_assets`; texture uploads have their own byte/time budget.
-    pub(crate) mesh_uploads: u8,
     pub textures: rustudio_core::assets::TextureCache,
     /// Clothing-template box meshes by body part name.
     pub clothing_meshes: std::collections::HashMap<String, u32>,
@@ -126,9 +123,11 @@ pub struct Game {
     /// Bumped whenever a downloaded asset arrives (parts waiting on one are redone).
     pub asset_gen: u64,
     pub draws_asset_gen: u64,
-    /// matpack::generation() and wrap::generation() last seen.
+    /// matpack::generation(), wrap::generation() and
+    /// skin::base_generation() last seen.
     pub material_gen: u64,
     pub wrap_gen: u64,
+    pub skin_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -138,6 +137,9 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, rustudio_core::terrain::Voxels)>,
+    /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
+    /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
+    pub terrain_grid_sig: Option<(usize, u64)>,
     /// Terrain shader parameters to rebuild (colours, packs arriving), and
     /// the material-pack generation they were built at.
     pub terrain_params_dirty: bool,
@@ -171,13 +173,18 @@ pub struct Game {
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
     /// is shown (View > Show Core UI; off by default in `--headless` runs).
     pub show_core_gui: bool,
-    /// Fingers (touch screens): what the viewport laid out for them and the
-    /// movement stick's state (crates/rustudio-engine/src/touch_input.rs).
-    /// (`touch` above is the simulated device's mouse-as-touch.)
-    pub fingers: rustudio_engine::touch_input::Touch,
+    #[cfg(test)]
+    pub(crate) force_native_touch: bool,
 }
 
 impl Game {
+    /// Releases recoverable CPU caches at a frame boundary after the OS's
+    /// low-memory notice. The document, GPU resources and in-flight work
+    /// remain valid; bytes are fetched or decoded again only when needed.
+    pub fn release_memory(&mut self) -> (usize, usize) {
+        (self.assets.trim_memory(), self.textures.trim_memory())
+    }
+
     /// Camera.ViewportSize: a simulated device's safe area in its points,
     /// else the view in window points.
     pub fn script_view_size(&self) -> [f32; 2] {
@@ -187,13 +194,55 @@ impl Game {
         }
     }
 
+    /// True when running on a real touch device (mobile web / Android) without
+    /// the desktop Device Simulator active.
+    pub fn native_touch_mode(&self) -> bool {
+        #[cfg(test)]
+        if self.device.is_none() && self.force_native_touch {
+            return true;
+        }
+        self.device.is_none()
+            && (cfg!(any(target_os = "android", target_os = "ios"))
+                || (cfg!(target_arch = "wasm32")
+                    && rustudio_core::rustudio_settings::mobile_ui()))
+    }
+
     /// What the client is told about its device: the simulated device's own
-    /// input, else Studio's desktop; a key on a phone, or a mouse or key on
-    /// a console, turns its keyboard and mouse on until the next touch
-    /// (measured in Studio's simulator).
+    /// input, else real mobile touch when running on a touch screen, else
+    /// Studio's desktop; a key on a phone, or a mouse or key on a console,
+    /// turns its keyboard and mouse on until the next touch.
     pub fn device_input(&self) -> rustudio_engine::runtime::ext::DeviceInput {
-        use rustudio_core::devices::Preferred;
-        let mut d = self.device.as_ref().map(|v| v.input()).unwrap_or_default();
+        use rustudio_core::devices::{DisplaySize, InputFlags, Preferred};
+        let mut d = match &self.device {
+            Some(v) => v.input(),
+            None if self.native_touch_mode() => {
+                let w = self.viewport_rect.width().max(1.0);
+                let h = self.viewport_rect.height().max(1.0);
+                rustudio_engine::runtime::ext::DeviceInput {
+                    flags: InputFlags {
+                        touch: true,
+                        keyboard: false,
+                        mouse: false,
+                        gamepad: false,
+                        ten_foot: false,
+                        preferred: Preferred::Touch,
+                    },
+                    portrait: h > w,
+                    screen: [w, h],
+                    safe: [0.0; 4],
+                    display_size: if w.min(h) < 600.0 {
+                        DisplaySize::Small
+                    } else {
+                        DisplaySize::Medium
+                    },
+                    simulated: false,
+                    flip: false,
+                    id: 0,
+                    own_pad: false,
+                }
+            }
+            None => Default::default(),
+        };
         if d.simulated && !(d.flags.keyboard && d.flags.mouse) && self.input_flip != InputFlip::None {
             d.flip = true;
             d.flags.keyboard = true;
@@ -215,21 +264,37 @@ impl Game {
         d
     }
 
-    /// Mouse-as-touch: Play on a simulated touch device without a mouse
-    /// (phones, tablets, the TV).
+    /// Touch mode: Play on a simulated touch device without a mouse (phones,
+    /// tablets, the TV), or natively on a real mobile touchscreen.
     pub fn touch_mode(&self) -> bool {
-        let flags = self.device.as_ref().map(|v| v.device.flags());
-        flags.is_some_and(|f| f.touch && !f.mouse)
-            && self.play.as_ref().is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Play && s.showing == rustudio_engine::runtime::Side::Client)
+        let sim_touch = self
+            .device
+            .as_ref()
+            .map(|v| v.device.flags())
+            .is_some_and(|f| f.touch && !f.mouse);
+        (sim_touch || self.native_touch_mode())
+            && self.play.as_ref().is_some_and(|s| {
+                s.mode == rustudio_engine::runtime::RunMode::Play
+                    && s.showing == rustudio_engine::runtime::Side::Client
+            })
     }
 
     /// The device screen's centre and extent in GUI coordinates (the
     /// second finger mirrors about the whole screen's centre, measured).
     pub fn touch_frame(&self) -> Option<(egui::Pos2, egui::Rect)> {
-        let v = self.device.as_ref()?;
-        let o = egui::vec2(-v.safe.left, -v.safe.top - mech::GUI_TOP_INSET);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO + o, egui::vec2(v.logical[0], v.logical[1]));
-        Some((screen.center(), screen))
+        if let Some(v) = self.device.as_ref() {
+            let o = egui::vec2(-v.safe.left, -v.safe.top - mech::GUI_TOP_INSET);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO + o, egui::vec2(v.logical[0], v.logical[1]));
+            Some((screen.center(), screen))
+        } else if self.native_touch_mode() {
+            let screen = egui::Rect::from_min_size(
+                egui::pos2(0.0, -mech::GUI_TOP_INSET),
+                self.viewport_rect.size(),
+            );
+            Some((screen.center(), screen))
+        } else {
+            None
+        }
     }
 
     /// A window point in the view as GUI-space coordinates (InputObject /
@@ -245,28 +310,6 @@ impl Game {
         }
     }
 
-    /// Answers the phone's memory warning without discarding the document,
-    /// GPU resources, downloads in flight or any editor feature. The two
-    /// return values are downloaded bytes and unpinned decoded pixels made
-    /// reclaimable (shared copies may still be in use elsewhere).
-    pub fn release_memory(&mut self) -> (usize, usize) {
-        let released = (self.assets.trim_memory(), self.textures.trim_memory());
-        // Decoded/download byte trimming alone leaves the largest cache on a
-        // complex place untouched: GPU textures. Keep slot indices valid and
-        // white, then regenerate visible ones over subsequent budgeted frames.
-        let gpu_bytes = self.renderer.as_mut().map_or(0, |renderer| renderer.release_cached_textures());
-        if gpu_bytes > 0 {
-            self.textures.trim_gpu();
-            self.asset_gen = self.asset_gen.wrapping_add(1);
-            // Asset regeneration alone only revisits parts already waiting.
-            // A full scene sync is what re-requests textures on settled parts.
-            self.scene.doc_id = 0;
-            self.vf_scene.doc_id = 0;
-            log::warn!("memory: released {} MiB of cached part textures; visible textures will reload", gpu_bytes >> 20);
-        }
-        released
-    }
-
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
@@ -277,14 +320,7 @@ impl Game {
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
-            let t0 = std::time::Instant::now();
-            let r = Renderer::with_caps(&rs.device, &rs.queue, &caps);
-            // (a phone shows black until the first frame: logcat
-            // `RustStdoutStderr` tells how long the renderer took of it)
-            if cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some() {
-                log::info!("[startup] renderer built in {} ms", t0.elapsed().as_millis());
-            }
-            r
+            Renderer::with_caps(&rs.device, &rs.queue, &caps)
         });
         Self {
             phys: Default::default(),
@@ -304,7 +340,6 @@ impl Game {
             play_thread: None,
             teleport_job: None,
             teleport_to: None,
-            doc_is_play_copy: false,
             quiet_stop: false,
             play_origin: None,
             play_input_pose_due: false,
@@ -319,6 +354,9 @@ impl Game {
             view_panel: egui::Rect::NOTHING,
             touch: Default::default(),
             touch_gpe: HashMap::new(),
+            multi_touch: Default::default(),
+            multi_touch_active_frame: false,
+            multi_touch_frame_events: Vec::new(),
             input_flip: InputFlip::None,
             mods_prev: egui::Modifiers::NONE,
             controller_on: false,
@@ -340,7 +378,6 @@ impl Game {
             highlight_index: None,
             effects: Default::default(),
             meshes: Default::default(),
-            mesh_uploads: 0,
             textures: Default::default(),
             clothing_meshes: Default::default(),
             vf_scene: Scene::viewport_frames(),
@@ -352,10 +389,12 @@ impl Game {
             draws_asset_gen: 0,
             material_gen: 0,
             wrap_gen: 0,
+            skin_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
+            terrain_grid_sig: None,
             terrain_params_dirty: true,
             terrain_params_gen: u64::MAX,
             terrain_present: [false; 23],
@@ -372,15 +411,16 @@ impl Game {
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
-            fingers: Default::default(),
+            #[cfg(test)]
+            force_native_touch: false,
         }
     }
 }
 
 fn timestamp() -> String {
     // Studio's Output timestamp: HH:MM:SS.mmm in local time.
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let ms = rustudio_core::time::SystemTime::now()
+        .duration_since(rustudio_core::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let secs = (ms / 1000) as i64;
@@ -394,9 +434,7 @@ fn timestamp() -> String {
 impl Game {
     pub fn push_log(&mut self, level: Level, text: impl Into<String>) {
         let text = text.into();
-        // Android: every Output line to logcat (`RustStdoutStderr`); the
-        // panel is small on a phone and a report needs the Info lines too.
-        if matches!(level, Level::Warn | Level::Error) || cfg!(target_os = "android") {
+        if matches!(level, Level::Warn | Level::Error) {
             eprintln!("[{level:?}] {text}");
         }
         tee_log(&text);
@@ -576,7 +614,6 @@ impl GameHost for () {}
 
 impl Game {
     pub fn poll_assets(&mut self) {
-        self.mesh_uploads = 0;
         for (err, m) in rustudio_core::studio_content::take_messages() {
             if err { self.error(m) } else { self.info(m) }
         }
@@ -586,7 +623,9 @@ impl Game {
             self.assets.wait_pending(std::time::Duration::from_secs(60));
         }
         let done = self.assets.poll();
-        if self.textures.poll_decoded() {
+        // (finished decodes, composites and mesh parses from the workers:
+        // the parts waiting on them are redone)
+        if self.textures.poll_decoded() | self.meshes.poll() {
             self.asset_gen += 1;
         }
         if rustudio_core::load_trace::on() {
@@ -621,7 +660,9 @@ impl Game {
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
+        #[allow(unused_mut)]
         let mut step = self.fixed_dt.unwrap_or_else(|| crate::run_harness::frame_grid(dt));
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(fixed) = self.fixed_dt.filter(|_| std::env::var_os("RUSTUDIO_GAME_CLOCK").is_some()) {
             step += rustudio_engine::runtime::take_game_clock_spent(1.0 / fixed);
         }

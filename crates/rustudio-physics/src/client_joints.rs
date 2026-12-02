@@ -12,7 +12,8 @@
 //! Laser Tag view model's Trim pieces, welded to its animated Body, stayed in
 //! the rest pose while the Body swung through Reload.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::{Instance, Ustr};
@@ -22,7 +23,7 @@ use rustudio_core::doc::{self, Document};
 use rustudio_core::math::Xform;
 
 /// Joint classes that hold two parts by C0 / C1.
-const JOINTS: [&str; 7] = ["Motor6D", "Weld", "Motor", "ManualWeld", "Snap", "Glue", "AnimationConstraint"];
+const JOINTS: [&str; 8] = ["Motor6D", "Weld", "Motor", "ManualWeld", "Snap", "Glue", "ManualGlue", "AnimationConstraint"];
 /// Rigid constraints without C0 / C1 (see the module note).
 const RIGID: [&str; 2] = ["WeldConstraint", "RigidConstraint"];
 
@@ -99,6 +100,14 @@ pub struct ClientJoints {
     /// poses in a row it is posed untracked (every frame, as before) for a
     /// while, then tried again.
     tracks: rustc_hash::FxHashMap<Ref, RigTrack>,
+    /// Camera position used on `wasm32` to distance-LOD distant animated NPC rigs.
+    cam_pos: Option<glam::Vec3>,
+    /// Rigs that have been posed at least once (so LOD never leaves a distant rig in T-pose).
+    posed_once: HashSet<Ref>,
+    /// Joints and parts read by `solve_rest`: when no journal mark touches any
+    /// of these (and no tree mark arrives), `solve_rest` is an O(1) no-op.
+    rest_reads: HashSet<Ref>,
+    rest_solved: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -143,7 +152,38 @@ fn anchored(d: &Document, p: Ref) -> bool {
     matches!(d.prop_key(p, ukey!("Anchored")), Some(Variant::Bool(true)))
 }
 
+/// Resolves an Attachment or Bone (including nested Attachments/Bones) to its
+/// owning BasePart and frame in that part's local space.
+fn attachment_in_part(cd: &Document, a: Ref) -> Option<(Ref, Xform)> {
+    rustudio_core::attachment::in_part(cd, a, true)
+}
+
+fn is_identity(xf: &Xform) -> bool {
+    xf.pos.length_squared() < 1e-12 && xf.rot.abs_diff_eq(glam::Mat3::IDENTITY, 1e-6)
+}
+
+/// Joint's Transform, falling back to `CurrentAngle` (rotation around local Z)
+/// for `Motor` / `Motor6D` when `Transform` is identity.
+fn joint_transform(joint: &Instance, ident: Xform) -> Xform {
+    let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+    if matches!(joint.class.as_str(), "Motor" | "Motor6D") && is_identity(&t) {
+        let angle = match joint.properties.get(&ukey!("CurrentAngle")) {
+            Some(Variant::Float32(v)) if v.is_finite() => *v,
+            Some(Variant::Float64(v)) if v.is_finite() => *v as f32,
+            _ => 0.0,
+        };
+        if angle != 0.0 {
+            return Xform { pos: glam::Vec3::ZERO, rot: glam::Mat3::from_rotation_z(angle) };
+        }
+    }
+    t
+}
+
 impl ClientJoints {
+    pub fn set_camera_pos(&mut self, pos: glam::Vec3) {
+        self.cam_pos = Some(pos);
+    }
+
     /// Places the client-only parts of `cd` (the client's DataModel) from
     /// their joints. `c2s` maps client instances the server also has.
     pub fn solve(&mut self, cd: &mut Document, c2s: &rustudio_core::RefMap) {
@@ -228,20 +268,31 @@ impl ClientJoints {
             false
         };
         let wanted = |cd: &Document, r: Ref| !c2s.contains_key(&r) && is_joint(cd, r) && in_world(cd, r);
+        let mut rest_dirty = !self.rest_solved;
         match marks {
             doc::Marks::Some(marks) if cd.id == self.doc_id => {
                 for m in marks {
-                    let doc::Mark::Tree(t) = m else { continue };
-                    for r in cd.subtree(t) {
-                        if wanted(cd, r) {
-                            self.joints.insert(r);
-                        } else {
-                            self.joints.remove(&r);
+                    match m {
+                        doc::Mark::Tree(t) => {
+                            rest_dirty = true;
+                            for r in cd.subtree(t) {
+                                if wanted(cd, r) {
+                                    self.joints.insert(r);
+                                } else {
+                                    self.joints.remove(&r);
+                                }
+                            }
+                        }
+                        doc::Mark::Prop(r, _) => {
+                            if !rest_dirty && self.rest_reads.contains(&r) {
+                                rest_dirty = true;
+                            }
                         }
                     }
                 }
             }
             _ => {
+                rest_dirty = true;
                 self.doc_id = cd.id;
                 self.joints = cd
                     .dom
@@ -256,18 +307,27 @@ impl ClientJoints {
             self.welds.retain(|j, _| cd.dom.get_by_ref(*j).is_some());
         }
         if self.joints.is_empty() {
+            self.rest_reads.clear();
+            self.rest_solved = true;
             return;
         }
+        if !rest_dirty {
+            return;
+        }
+        self.rest_reads.clear();
         // (joint, part0, part1, C0 · Transform, C1)
         let mut edges: Vec<(Ref, Ref, Xform, Xform)> = Vec::new();
-        let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::new();
+        let mut by_part: HashMap<Ref, Vec<usize>> = HashMap::default();
         let joints: Vec<Ref> = self.joints.iter().copied().collect();
         rustudio_core::bench::add("cj_joints", 0.0, joints.len() as u64);
         for j in joints {
+            self.rest_reads.insert(j);
             let Some(joint) = cd.dom.get_by_ref(j) else { continue };
             let Some((p0, p1, c0, c1)) = self.frames(cd, joint) else {
                 continue;
             };
+            self.rest_reads.insert(p0);
+            self.rest_reads.insert(p1);
             let is_part = |r: Ref| {
                 cd.dom
                     .get_by_ref(r)
@@ -277,12 +337,13 @@ impl ClientJoints {
                 continue;
             }
             let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
-            let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+            let t = joint_transform(joint, ident);
             let i = edges.len();
             edges.push((p0, p1, compose(&c0, &t), c1));
             by_part.entry(p0).or_default().push(i);
             by_part.entry(p1).or_default().push(i);
         }
+        self.rest_solved = true;
         // Outward from each anchored part, and from each part the server
         // has (its place comes from the server's simulation and
         // replication; a client-only part welded to it rides along, as a
@@ -290,7 +351,7 @@ impl ClientJoints {
         // game's aura clones and FakeHead accessories welded to the
         // character's limbs from a client script). Parts with neither in
         // their assembly would fall in Studio and are left where they are.
-        let mut placed: HashMap<Ref, Xform> = HashMap::new();
+        let mut placed: HashMap<Ref, Xform> = HashMap::default();
         let mut queue: VecDeque<Ref> = VecDeque::new();
         for &p in by_part.keys() {
             if anchored(cd, p) || c2s.contains_key(&p) {
@@ -300,7 +361,7 @@ impl ClientJoints {
                 }
             }
         }
-        let mut moved: HashSet<Ref> = HashSet::new();
+        let mut moved: HashSet<Ref> = HashSet::default();
         while let Some(p) = queue.pop_front() {
             let at = placed[&p];
             for &i in by_part.get(&p).map(|v| v.as_slice()).unwrap_or(&[]) {
@@ -351,17 +412,24 @@ impl ClientJoints {
             if disabled {
                 return None;
             }
+            if class == "AnimationConstraint" {
+                if let (Some(a0), Some(a1)) = (part_ref(cd, j, ukey!("Attachment0")), part_ref(cd, j, ukey!("Attachment1"))) {
+                    let ((p0, c0), (p1, c1)) = (attachment_in_part(cd, a0)?, attachment_in_part(cd, a1)?);
+                    return Some((p0, p1, c0, c1));
+                }
+            }
             return rustudio_core::body::joint_frames_for(cd, joint);
         }
         if !rustudio_core::body::joint_enabled(cd, j) {
             return None;
         }
-        let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
         let ident = Xform::from_cframe(&rbx_dom_weak::types::CFrame::identity());
         if class == "RigidConstraint" {
-            let a = |k: Ustr| part_ref(cd, j, k).and_then(|a| cframe(cd, a, ukey!("CFrame"))).unwrap_or(ident);
-            return Some((p0, p1, a(ukey!("Attachment0")), a(ukey!("Attachment1"))));
+            let (a0, a1) = (part_ref(cd, j, ukey!("Attachment0"))?, part_ref(cd, j, ukey!("Attachment1"))?);
+            let ((p0, c0), (p1, c1)) = (attachment_in_part(cd, a0)?, attachment_in_part(cd, a1)?);
+            return Some((p0, p1, c0, c1));
         }
+        let (p0, p1) = rustudio_core::body::joint_parts(cd, j)?;
         match self.welds.get(&j) {
             Some(&(a, b, rel)) if a == p0 && b == p1 => Some((p0, p1, rel, ident)),
             _ => {
@@ -382,6 +450,7 @@ impl ClientJoints {
                 self.rig_joints.clear();
                 self.joint_rig.clear();
                 self.posed.clear();
+                self.posed_once.clear();
                 self.read_by.clear();
                 self.reads_of.clear();
                 return;
@@ -391,12 +460,16 @@ impl ClientJoints {
             return;
         }
         if !self.posed.is_empty() {
+            let mut to_unpose = Vec::new();
             for m in list {
                 let (doc::Mark::Prop(r, _) | doc::Mark::Tree(r)) = *m;
                 if let Some(models) = self.read_by.get(&r) {
-                    for model in models.clone() {
-                        self.unpose(model);
-                    }
+                    to_unpose.extend_from_slice(models);
+                }
+            }
+            for model in to_unpose {
+                if self.posed.contains_key(&model) {
+                    self.unpose(model);
                 }
             }
         }
@@ -464,7 +537,7 @@ impl ClientJoints {
         let rigs = std::mem::take(&mut self.rigs);
         let (mut kept_count, mut joint_count) = (0u64, 0u64);
         let check = check_kept();
-        for &root in &rigs {
+        for (rig_idx, &root) in rigs.iter().enumerate() {
             let Some(model) = cd.dom.get_by_ref(root).map(|i| i.parent()) else {
                 continue;
             };
@@ -477,6 +550,28 @@ impl ClientJoints {
                 continue;
             }
             let Some(at) = cframe(cd, root, ukey!("CFrame")) else { continue };
+            // On single-threaded wasm32, distance-LOD distant animated NPC rigs
+            // so mobs across the map don't pose + write DOM CFrames 4x/frame.
+            #[cfg(target_arch = "wasm32")]
+            if let Some(cam) = self.cam_pos {
+                if self.posed_once.contains(&model) {
+                    let d2 = (at.pos - cam).length_squared();
+                    let stride = if d2 > 220.0 * 220.0 {
+                        6
+                    } else if d2 > 100.0 * 100.0 {
+                        3
+                    } else {
+                        1
+                    };
+                    if stride > 1 && (self.frame + rig_idx as u64) % stride != 0 {
+                        continue;
+                    }
+                } else {
+                    self.posed_once.insert(model);
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = rig_idx;
             let kept = self.posed.get(&model) == Some(&root);
             if kept {
                 kept_count += 1;
@@ -539,6 +634,18 @@ impl ClientJoints {
                         if let Some(Variant::Ref(r)) = joint.properties.get(&k) {
                             if r.is_some() {
                                 reads.push(*r);
+                                // Track ancestor Attachments / Bones up to the owning BasePart.
+                                if k == ukey!("Attachment0") || k == ukey!("Attachment1") {
+                                    let mut cur = cd.dom.get_by_ref(*r).map(|i| i.parent());
+                                    while let Some(anc) = cur.filter(|x| x.is_some()) {
+                                        let Some(ai) = cd.dom.get_by_ref(anc) else { break };
+                                        if doc::is_a(&ai.class, "BasePart") {
+                                            break;
+                                        }
+                                        reads.push(anc);
+                                        cur = Some(ai.parent());
+                                    }
+                                }
                             }
                         }
                     }
@@ -549,7 +656,7 @@ impl ClientJoints {
                 if track {
                     reads.extend([p0, p1]);
                 }
-                let t = cframe_for(joint, ukey!("Transform")).unwrap_or(ident);
+                let t = joint_transform(joint, ident);
                 scratch.edges.push(RigEdge {
                     parts: [p0, p1],
                     frames: [compose(&c0, &t), c1],

@@ -56,7 +56,68 @@ pub fn base(id: &str, bytes: &[u8]) -> Option<Arc<Base>> {
     if let Some(b) = BASES.lock().ok()?.get(id) {
         return b.clone();
     }
-    let b = rustudio_core::mesh::parse(bytes).ok().and_then(|m| {
+    let b = parse_base(bytes);
+    if let Ok(mut g) = BASES.lock() {
+        g.insert(id.to_string(), b.clone());
+    }
+    rustudio_core::assets::bump_mesh_generation();
+    b
+}
+
+/// Skinned bases being parsed on the asset workers (`base_async`), each
+/// with its ticket: one forgotten meanwhile (`forget_base`) is dropped.
+static PARSING: std::sync::LazyLock<Mutex<(u64, HashMap<String, u64>)>> =
+    std::sync::LazyLock::new(|| Mutex::new((0, HashMap::new())));
+
+/// Bumped when a skinned base parsed on the asset workers is in.
+static BASE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Changes when `base_async` has a new base ready (the parts waiting on it
+/// are redone).
+pub fn base_generation() -> u64 {
+    BASE_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `base`, parsed on the asset workers (as Roblox's MeshContentProvider
+/// parses meshes on its worker, asset_work.rs): Some once parsed (None
+/// inside: not skinned), None while it parses.
+pub fn base_async(id: &str, bytes: Arc<Vec<u8>>) -> Option<Option<Arc<Base>>> {
+    if !rustudio_core::assets::place_content_ok(id) {
+        return Some(None);
+    }
+    if let Some(b) = BASES.lock().ok()?.get(id) {
+        return Some(b.clone());
+    }
+    if rustudio_core::assets::sync_decode() {
+        return Some(base(id, &bytes));
+    }
+    let mut p = PARSING.lock().ok()?;
+    if p.1.contains_key(id) {
+        return None;
+    }
+    p.0 += 1;
+    let ticket = p.0;
+    p.1.insert(id.to_string(), ticket);
+    let id = id.to_string();
+    rustudio_core::asset_work::spawn(move || {
+        let b = parse_base(&bytes);
+        let Ok(mut p) = PARSING.lock() else { return };
+        if p.1.get(&id) != Some(&ticket) {
+            return;
+        }
+        p.1.remove(&id);
+        if let Ok(mut g) = BASES.lock() {
+            g.insert(id, b);
+        }
+        drop(p);
+        rustudio_core::assets::bump_mesh_generation();
+        BASE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    });
+    None
+}
+
+fn parse_base(bytes: &[u8]) -> Option<Arc<Base>> {
+    rustudio_core::mesh::parse(bytes).ok().and_then(|m| {
         let skin = m.skin.clone()?;
         if skin.corner_bones.len() != m.positions.len() || skin.bones.is_empty() {
             return None;
@@ -79,12 +140,7 @@ pub fn base(id: &str, bytes: &[u8]) -> Option<Arc<Base>> {
             skin,
             facs: rustudio_core::mesh::parse_mesh_facs(bytes),
         }))
-    });
-    if let Ok(mut g) = BASES.lock() {
-        g.insert(id.to_string(), b.clone());
-    }
-    rustudio_core::assets::bump_mesh_generation();
-    b
+    })
 }
 
 /// The skinned base of a mesh already parsed by `base`, without its bytes.
@@ -92,6 +148,9 @@ pub fn base(id: &str, bytes: &[u8]) -> Option<Arc<Base>> {
 pub fn forget_base(id: &str) {
     if let Ok(mut b) = BASES.lock() {
         b.remove(id);
+    }
+    if let Ok(mut p) = PARSING.lock() {
+        p.1.remove(id);
     }
     rustudio_core::assets::bump_mesh_generation();
     rig_changed();
@@ -211,19 +270,10 @@ pub fn has_bones(doc: &Document, part: Ref) -> bool {
     }
     let index = all.entry(doc.id).or_default();
     if index.gen != gen {
-        *index = RigIndex::build(doc, gen);
+        *index = RigIndex { gen, ..Default::default() };
     }
-    // No Bone or FaceControls anywhere (most places): nothing to walk. The
-    // assembly walk below ran per mesh part on every redo of the draws,
-    // seconds a frame in a place with thousands of jointed mesh parts.
-    if index.bone_above.is_empty() && index.face_above.is_empty() {
-        return false;
-    }
-    if index.face_above.contains(&part) || index.bone_above.contains(&part) {
+    if *index.parts.entry(part).or_insert_with(|| rigged_below(doc, part, true)) {
         return true;
-    }
-    if index.bone_above.is_empty() {
-        return false;
     }
     // A Bone under another part of its assembly (`bone_hosts`): the joints
     // under its model, grouped once per model.
@@ -232,12 +282,14 @@ pub fn has_bones(doc: &Document, part: Ref) -> bool {
     }) else {
         return false;
     };
-    if !index.models.contains_key(&model) {
-        let rig = ModelRig::build(doc, model, &index.bone_above);
-        index.models.insert(model, rig);
-    }
-    let rig = &index.models[&model];
-    rig.group.get(&part).is_some_and(|g| rig.with_bones[*g as usize])
+    // (a model with no Bone below it has nothing to group: most places. A
+    // Bone under a part outside the model, jointed to it from inside, is
+    // not seen; avatar and importer rigs keep theirs inside: estimated)
+    let rig = index.models.entry(model).or_insert_with(|| {
+        let _s = rustudio_core::bench::scope("skin_model_rig");
+        rigged_below(doc, model, false).then(|| ModelRig::build(doc, model))
+    });
+    rig.as_ref().is_some_and(|rig| rig.group.get(&part).is_some_and(|g| rig.with_bones[*g as usize]))
 }
 
 /// Whether `part` is jointed to at least one other part inside a Model
@@ -255,13 +307,16 @@ pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
     }
     let index = all.entry(doc.id).or_default();
     if index.gen != gen {
-        *index = RigIndex::build(doc, gen);
+        *index = RigIndex { gen, ..Default::default() };
     }
-    if !index.models.contains_key(&model) {
-        let rig = ModelRig::build(doc, model, &index.bone_above);
-        index.models.insert(model, rig);
+    // (a model `has_bones` found no Bone below is grouped now: its groups
+    // all without bones, as has_bones would have them)
+    let rig = index.models.entry(model).or_insert(None);
+    if rig.is_none() {
+        let _s = rustudio_core::bench::scope("skin_model_rig");
+        *rig = Some(ModelRig::build(doc, model));
     }
-    index.models[&model].group.contains_key(&part)
+    rig.as_ref().is_some_and(|rig| rig.group.contains_key(&part))
 }
 
 /// Rest-pose CFrame of every BasePart in `part`'s jointed assembly, relative
@@ -270,14 +325,16 @@ pub fn part_in_jointed_model(doc: &Document, part: Ref) -> bool {
 /// RigidConstraint / WeldConstraint / AnimationConstraint) with joint
 /// `Transform = Identity` — matching Studio's `Skeleton::computeTransforms`
 /// rest pose and `FastCluster` BasePart skinning.
-fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
+/// Also returns the rigid joints traversed in `part`'s connected component.
+fn assembly_rest_poses(doc: &Document, part: Ref) -> (HashMap<Ref, Xform>, Vec<Ref>) {
     let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
     let mut rest = HashMap::new();
     rest.insert(part, ident);
+    let mut used_joints = Vec::new();
     let Some(model) = doc.dom.get_by_ref(part).map(|i| i.parent()).filter(|m| {
         doc.class_of(*m).is_some_and(|c| rustudio_core::doc::is_a(&c, "Model"))
     }) else {
-        return rest;
+        return (rest, used_joints);
     };
     let att_local = |a: Ref, p: Ref| -> Xform {
         let mut chain = Vec::new();
@@ -295,7 +352,7 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         }
         out
     };
-    let mut adj: HashMap<Ref, Vec<(Ref, Xform)>> = HashMap::new();
+    let mut adj: HashMap<Ref, Vec<(Ref, Xform, Ref)>> = HashMap::new();
     for i in doc.dom.descendants_of(model) {
         let j = i.referent();
         if !rustudio_core::body::is_rigid_joint(&i.class)
@@ -325,8 +382,8 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
         };
         if let Some((p0, p1, rel)) = edge {
             if p0 != p1 {
-                adj.entry(p0).or_default().push((p1, rel));
-                adj.entry(p1).or_default().push((p0, inv(&rel)));
+                adj.entry(p0).or_default().push((p1, rel, j));
+                adj.entry(p1).or_default().push((p0, inv(&rel), j));
             }
         }
     }
@@ -335,26 +392,31 @@ fn assembly_rest_poses(doc: &Document, part: Ref) -> HashMap<Ref, Xform> {
     while let Some(cur) = queue.pop_front() {
         let cur_xf = rest[&cur];
         if let Some(neighbors) = adj.get(&cur) {
-            for (next, step) in neighbors {
+            for (next, step, j) in neighbors {
                 if !rest.contains_key(next) {
                     rest.insert(*next, mul(&cur_xf, step));
+                    used_joints.push(*j);
                     queue.push_back(*next);
                 }
             }
         }
     }
-    rest
+    (rest, used_joints)
 }
 
-/// Where a document's Bones and FaceControls are (for `has_bones`), valid
-/// until the rig changes, as the bone lookups are.
+/// Which parts are skinned (for `has_bones`) and how each model's parts are
+/// jointed (also `part_in_jointed_model`), valid until the rig changes, as
+/// the bone lookups are: filled in per part and per model as they are
+/// asked about. (It was a walk of the whole document on every rig change:
+/// 10 ms each time a character with a dynamic head arrived.)
 #[derive(Default)]
 struct RigIndex {
     gen: u64,
-    /// Every instance with a Bone / a FaceControls below it.
-    bone_above: std::collections::HashSet<Ref>,
-    face_above: std::collections::HashSet<Ref>,
-    models: HashMap<Ref, ModelRig>,
+    /// Part → a Bone or FaceControls is below it.
+    parts: HashMap<Ref, bool>,
+    /// Model → its jointed groups (None: no Bone below the model, and its
+    /// joints not asked about).
+    models: HashMap<Ref, Option<ModelRig>>,
 }
 
 /// The rigid joints under one model as groups of jointed parts (what
@@ -365,8 +427,13 @@ struct ModelRig {
     with_bones: Vec<bool>,
 }
 
+/// Whether a Bone (or, with `face`, a FaceControls) is below `r`.
+fn rigged_below(doc: &Document, r: Ref, face: bool) -> bool {
+    doc.dom.descendants_of(r).any(|i| i.class == "Bone" || (face && i.class == "FaceControls"))
+}
+
 impl ModelRig {
-    fn build(doc: &Document, model: Ref, bone_above: &std::collections::HashSet<Ref>) -> Self {
+    fn build(doc: &Document, model: Ref) -> Self {
         let mut slot: HashMap<Ref, u32> = HashMap::new();
         let mut parent: Vec<u32> = Vec::new();
         fn find(parent: &mut [u32], mut i: u32) -> u32 {
@@ -396,30 +463,11 @@ impl ModelRig {
         for (r, i) in slot {
             let g = find(&mut parent, i);
             group.insert(r, g);
-            with_bones[g as usize] |= bone_above.contains(&r);
-        }
-        ModelRig { group, with_bones }
-    }
-}
-
-impl RigIndex {
-    fn build(doc: &Document, gen: u64) -> Self {
-        let mut index = RigIndex { gen, ..Default::default() };
-        for i in doc.dom.descendants() {
-            let set = match i.class.as_str() {
-                "Bone" => &mut index.bone_above,
-                "FaceControls" => &mut index.face_above,
-                _ => continue,
-            };
-            let mut cur = i.parent();
-            while let Some(p) = doc.dom.get_by_ref(cur) {
-                if !set.insert(cur) {
-                    break;
-                }
-                cur = p.parent();
+            if !with_bones[g as usize] {
+                with_bones[g as usize] = rigged_below(doc, r, false);
             }
         }
-        index
+        ModelRig { group, with_bones }
     }
 }
 
@@ -451,18 +499,41 @@ fn face_controls(doc: &Document, part: Ref) -> Vec<Ref> {
     doc.dom.descendants_of(part).filter(|i| i.class == "FaceControls").map(|i| i.referent()).collect()
 }
 
-/// Bumped when Bones, rigid joints or FaceControls are added, removed,
-/// renamed or re-pointed (scene.rs sees the marks): cached bone lookups
-/// are rebuilt after it.
+/// Bumped when Bones or FaceControls are added, removed, or moved (invalidates
+/// `RigIndex::bone_above`/`face_above`, which walks the whole document).
+static BONE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Bumped when rigid joints or Bones/FaceControls change topology (invalidates
+/// per-model joint groups and bone lookups without re-walking the whole DOM).
 static RIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub fn rig_changed() {
+    BONE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Rigid joint topology changed (no Bone/FaceControls added or moved): drop
+/// cached `ModelRig` groups and `LOOKUPS`, keeping `RigIndex::bone_above`.
+pub fn joints_changed() {
+    RIG_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Invalidates one part's cached bone lookup (e.g. a joint in its assembly
+/// changed `C0`/`C1`), without touching any other part or `RigIndex`.
+pub fn forget_lookup(part: Ref) {
+    if let Ok(mut m) = LOOKUPS.lock() {
+        m.remove(&part);
+    }
+}
+
+/// Whether instances of this class are Bone / FaceControls (affect `BONE_GEN`).
+pub fn bone_class(class: &str) -> bool {
+    matches!(class, "Bone" | "FaceControls")
 }
 
 /// Whether instances of this class change which Bones skin a part.
 pub fn rig_class(class: &str) -> bool {
-    matches!(class, "Bone" | "FaceControls") || rustudio_core::body::is_rigid_joint(class)
+    bone_class(class) || rustudio_core::body::is_rigid_joint(class)
 }
 
 /// What drives one mesh bone: a Bone instance, or a BasePart in the same
@@ -516,9 +587,10 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     // Walk the assembly's joints only when some mesh bone has no Bone on
     // `part` itself (the BFS over the model's joints is the costly part).
     let mut rest_map: HashMap<Ref, Xform> = HashMap::new();
+    let mut rest_joints: Vec<Ref> = Vec::new();
     let mut part_by_name: HashMap<&str, Ref> = HashMap::new();
     if base.skin.bones.iter().any(|b| !by_name.contains_key(b.name.as_str())) {
-        rest_map = assembly_rest_poses(doc, part);
+        (rest_map, rest_joints) = assembly_rest_poses(doc, part);
         if rest_map.len() > 1 {
             if let Some(i) = doc.dom.get_by_ref(part) {
                 part_by_name.insert(i.name.as_str(), part);
@@ -581,8 +653,15 @@ pub fn lookup(doc: &Document, part: Ref, base: &Base) -> Arc<Lookup> {
     // When another jointed BasePart drives this mesh, moving `part` itself
     // also changes `part_inv * other_part`, so `part` must re-skin on its own
     // CFrame change (otherwise scene.rs treats it as a rigid move).
-    if has_other_part && seen.insert(part) {
-        deps.push(part);
+    if has_other_part {
+        if seen.insert(part) {
+            deps.push(part);
+        }
+        for j in rest_joints {
+            if seen.insert(j) {
+                deps.push(j);
+            }
+        }
     }
     let l = Arc::new(Lookup { gen, doc: doc.id, bones, part_rest, deps, any });
     if let Ok(mut m) = LOOKUPS.lock() {
@@ -1278,6 +1357,127 @@ mod tests {
             l_world.abs_diff_eq(u_world, 1e-5),
             "seam gap! lower={l_world:?} upper={u_world:?}"
         );
+    }
+
+    /// An S15 skinned arm (a catalog body whose meshes have no Bone
+    /// instances: their bones are the rig's parts, Root, …, RightUpperArm,
+    /// RightLowerArm) on an R15 rig jointed by AnimationConstraints, as a
+    /// place file or Team Create holds one (StarterPlayer.AvatarJointUpgrade
+    /// rigs; the constraint's Part0 / Part1 are neither saved nor
+    /// replicated). Bending the elbow moves the upper arm mesh's vertices
+    /// weighted to RightLowerArm with the lower arm, and the two meshes meet
+    /// at the elbow.
+    #[test]
+    fn s15_limb_follows_its_bone_parts_across_animation_constraints() {
+        use rbx_dom_weak::InstanceBuilder;
+        let v3 = |x: f32, y: f32, z: f32| rbx_dom_weak::types::Vector3::new(x, y, z);
+        let at = |p: Vec3| Xform { pos: p, rot: Mat3::IDENTITY };
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        let upper_rest = at(Vec3::new(1.5, 0.5, 0.0));
+        let lower_rest = at(Vec3::new(1.5, -0.5, 0.0));
+        let limb = |name: &str, cf: Xform, elbow_y: f32| {
+            InstanceBuilder::new("MeshPart")
+                .with_name(name)
+                .with_property("CFrame", cf.to_cframe())
+                .with_property("Size", v3(1.0, 1.0, 1.0))
+                .with_property("InitialSize", v3(1.0, 1.0, 1.0))
+                .with_child(
+                    InstanceBuilder::new("Attachment")
+                        .with_name("RightElbowRigAttachment")
+                        .with_property("CFrame", at(Vec3::new(0.0, elbow_y, 0.0)).to_cframe()),
+                )
+        };
+        let upper = doc.dom.insert(model, limb("RightUpperArm", upper_rest, -0.5));
+        let lower = doc.dom.insert(model, limb("RightLowerArm", lower_rest, 0.5));
+        let (a0, a1) = (doc.dom.get_by_ref(upper).unwrap().children()[0], doc.dom.get_by_ref(lower).unwrap().children()[0]);
+        doc.dom.insert(
+            lower,
+            InstanceBuilder::new("AnimationConstraint")
+                .with_name("RightElbow")
+                .with_property("Attachment0", Variant::Ref(a0))
+                .with_property("Attachment1", Variant::Ref(a1)),
+        );
+        // A weld whose Part1 is gone (a tool's handle destroyed while it was
+        // welded) holds nothing: the rig is read past it (it panicked in
+        // `descendants_of` before).
+        let gone = doc.dom.insert(model, InstanceBuilder::new("Part").with_name("Handle"));
+        doc.dom.insert(model, InstanceBuilder::new("Weld").with_property("Part0", Variant::Ref(upper)).with_property("Part1", Variant::Ref(gone)));
+        doc.dom.destroy(gone);
+        rig_changed();
+        // The mesh's bones as the file has them (mesh space = the part's,
+        // the limb bones turned 180° about X), one vertex at the elbow seam
+        // split between the two bones and one below it on RightLowerArm.
+        let flip = Mat3::from_diagonal(Vec3::new(1.0, -1.0, -1.0));
+        let arm_base = |verts: Vec<Vec3>, bones: Vec<[u16; 4]>, weights: Vec<[f32; 4]>, part_y: f32| {
+            let n = verts.len();
+            // (bone positions in this mesh's space: the part's centre at part_y)
+            let bone = |name: &str, parent: Option<usize>, rot: Mat3, y: f32| SkinBone { name: name.into(), parent, rot, pos: Vec3::new(0.0, y - part_y, 0.0) };
+            Base {
+                positions: verts,
+                normals: vec![Vec3::Z; n],
+                uvs: vec![Vec2::ZERO; n],
+                colors: Vec::new(),
+                extent: Vec3::ONE,
+                center: Vec3::ZERO,
+                facs: None,
+                whole: true,
+                firsts: (0..n as u32).collect(),
+                corner_unique: (0..n as u32).collect(),
+                skin: Skin {
+                    bones: vec![
+                        bone("Root", None, Mat3::IDENTITY, -1.0),
+                        bone("HumanoidRootNode", Some(0), Mat3::IDENTITY, -1.0),
+                        bone("RightUpperArm", Some(1), flip, 0.75),
+                        bone("RightLowerArm", Some(2), flip, 0.0),
+                    ],
+                    corner_bones: bones,
+                    corner_weights: weights,
+                    corner_vertex: (0..n as u32).collect(),
+                    vertex_bones: Vec::new(),
+                    vertex_weights: Vec::new(),
+                },
+            }
+        };
+        let half = [0.5, 0.5, 0.0, 0.0];
+        let whole = [1.0, 0.0, 0.0, 0.0];
+        // Upper arm mesh: seam (0.3, 0, 0.2) world → local y -0.5; overlap at y -0.7.
+        let upper_base = arm_base(
+            vec![Vec3::new(0.3, -0.5, 0.2), Vec3::new(0.3, -0.7, 0.2)],
+            vec![[2, 3, 0, 0], [3, 0, 0, 0]],
+            vec![half, whole],
+            0.5,
+        );
+        let lower_base = arm_base(vec![Vec3::new(0.3, 0.5, 0.2)], vec![[2, 3, 0, 0]], vec![half], -0.5);
+
+        // AnimationConstraint-jointed parts are one jointed model: skinned.
+        assert_eq!(rustudio_core::body::joint_parts(&doc, doc.dom.get_by_ref(lower).unwrap().children()[1]), Some((upper, lower)));
+        assert!(part_in_jointed_model(&doc, upper));
+        assert!(lookup(&doc, upper, &upper_base).any);
+        assert!(lookup(&doc, upper, &upper_base).deps.contains(&lower));
+        assert!(matrices(&doc, upper, &upper_base, Vec3::ONE).is_none(), "at rest");
+
+        // Bend the elbow 90° about X (the constraint's Transform):
+        // lower = upper × Attachment0 × T × Attachment1⁻¹.
+        let t = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2) };
+        let lower_now = mul(&mul(&mul(&upper_rest, &at(Vec3::new(0.0, -0.5, 0.0))), &t), &inv(&at(Vec3::new(0.0, 0.5, 0.0))));
+        doc.dom.get_by_ref_mut(lower).unwrap().properties.insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(lower_now.to_cframe()));
+        doc.mark_prop(lower, rbx_dom_weak::ustr("CFrame"));
+
+        let um = matrices(&doc, upper, &upper_base, Vec3::ONE).expect("the upper arm deforms");
+        let lm = matrices(&doc, lower, &lower_base, Vec3::ONE).expect("the lower arm deforms");
+        let (up, _) = deform(&upper_base, &um, Vec3::ONE, origin_of(&doc, upper));
+        let (lp, _) = deform(&lower_base, &lm, Vec3::ONE, origin_of(&doc, lower));
+        // The overlap vertex rides on the lower arm: its rest point in the
+        // lower arm's frame, carried by the lower arm's pose now.
+        let rest_world = upper_rest.apply(Vec3::new(0.3, -0.7, 0.2));
+        let follows = lower_now.apply(inv(&lower_rest).apply(rest_world));
+        assert!(upper_rest.apply(up[1]).abs_diff_eq(follows, 1e-5), "{:?} vs {follows:?}", upper_rest.apply(up[1]));
+        assert!(!follows.abs_diff_eq(rest_world, 1e-2), "the bend moves it");
+        // Both meshes put the seam vertex at the same place.
+        let (us, ls) = (upper_rest.apply(up[0]), lower_now.apply(lp[0]));
+        assert!(us.abs_diff_eq(ls, 1e-5), "seam gap: upper {us:?} lower {ls:?}");
     }
 }
 

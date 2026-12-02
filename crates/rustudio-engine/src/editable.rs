@@ -130,6 +130,31 @@ fn is_editable_mesh(r: Ref) -> bool {
     with(|s| s.meshes.contains_key(&r))
 }
 
+/// Serializes an `EditableMesh` to Roblox binary `.mesh` bytes without mutating
+/// its snapshot generation or live rendering state.
+pub fn serialize_mesh_bytes(r: Ref) -> Result<Vec<u8>, String> {
+    let m = with(|s| s.meshes.get(&r).cloned())
+        .ok_or_else(|| "EditableMesh expected".to_string())?;
+    let m = lock(&m);
+    if !m.has_triangles() {
+        return Err("EditableMesh has no faces".to_string());
+    }
+    let (bytes, _, _) = m.to_mesh_bytes();
+    Ok(bytes)
+}
+
+/// Returns the current RGBA8 pixels of an `EditableImage`.
+pub fn image_rgba(r: Ref) -> Result<rustudio_core::texture::Rgba, String> {
+    with(|s| {
+        let img = s.images.get(&r).ok_or_else(|| "EditableImage expected".to_string())?;
+        Ok(rustudio_core::texture::Rgba {
+            width: img.w.max(1),
+            height: img.h.max(1),
+            pixels: (*img.px).clone(),
+        })
+    })
+}
+
 fn new_image(w: u32, h: u32, px: Vec<u8>) -> Image {
     Image { n: 0, w, h, px: Arc::new(px), gen: 1, users: HashSet::new() }
 }

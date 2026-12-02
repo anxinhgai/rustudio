@@ -25,34 +25,42 @@ pub use rbx_dom_weak as __rbx;
 pub use rustudio_account::studio_target;
 
 pub mod grass_stream;
+pub mod motion_trace;
 pub mod sim_clock;
 pub mod heap;
 pub mod load_trace;
 pub mod log;
 pub mod studio_content;
+pub mod studio_vfs;
 pub mod paths;
 #[cfg(target_os = "android")]
 pub mod android_dirs;
 #[cfg(target_os = "ios")]
 pub mod ios_dirs;
 pub mod platform;
+pub mod time;
+pub mod task;
 pub mod assets;
 pub mod asset_cache;
+pub mod asset_work;
 pub mod bench;
 pub mod profiler;
 pub mod collision_groups;
 pub mod crash;
 pub mod devices;
+pub mod client_flags;
 pub mod diagnostics;
 pub mod default_scripts;
 pub mod core_scripts;
 pub mod doc;
+pub mod engine_flags;
 /// Server ↔ client instance maps (Play replication) and their readers:
 /// Fx-hashed, as every frame looks up thousands of parts in them.
 pub type RefMap = std::collections::HashMap<rbx_dom_weak::types::Ref, rbx_dom_weak::types::Ref, rustc_hash::FxBuildHasher>;
 pub mod editable_source;
 pub mod attachment;
 pub mod game_settings;
+pub mod mobile_layout;
 pub mod rustudio_settings;
 pub mod fbx;
 pub mod fbx_anim;
@@ -63,6 +71,7 @@ pub mod math;
 pub mod mech;
 pub mod mesh;
 pub mod body;
+pub mod constraint;
 pub mod truss;
 pub mod mesh_bvh;
 pub mod project_values;

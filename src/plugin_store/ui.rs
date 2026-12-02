@@ -690,7 +690,8 @@ fn find_page(ui: &mut egui::Ui, m: &mut PluginManager, client: Option<SharedClie
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&h.name).strong());
                     let votes = h.up_percent.map(|p| format!("  ·  {p}% liked")).unwrap_or_default();
-                    ui.label(RichText::new(format!("By {}{}{}", h.creator_name, if h.verified { " ✔" } else { "" }, votes)).small().color(theme::TEXT_DIM));
+                    let unverified = if !h.verified { "  ·  Unverified creator" } else { "" };
+                    ui.label(RichText::new(format!("By {}{}{}", h.creator_name, unverified, votes)).small().color(theme::TEXT_DIM));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let id = super::cloud_id(h.id);

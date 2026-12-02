@@ -68,8 +68,9 @@ local function disabled(message,yielding)
         error(message,0)
     end
 end
--- Shared CreateAsset*/Version guard, , refuses a Play
--- datamodel before any upload (the edit-datamodel API is outside Play).
+-- Shared CreateAsset*/Version guard refuses a Play datamodel before any
+-- upload; Edit-mode uploads are installed by `assets_cloud_create.rs` right
+-- after this gate.
 M.CreateAssetAsync=disabled('CreateAssetAsync can only be used in the Edit datamodel',true)
 M.CreateAssetVersionAsync=M.CreateAssetAsync
 -- Verified false in StudioAppSettings; the only place override is 14883099012.

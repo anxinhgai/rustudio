@@ -11,7 +11,8 @@ use crate::anim_editor::constants::{
 };
 use crate::anim_editor::model::{AnimationData, Tick};
 use crate::anim_editor::state::{
-    ActiveDialog, EditorState, GridSpeedSetting, MigrationChoice, ToastKind, ValidationSeverity,
+    ActiveDialog, EditorState, GridSpeedSetting, MigrationChoice, PublishStatus,
+    PublishToRobloxState, ToastKind, ValidationSeverity,
 };
 use crate::anim_editor::theme::AceTheme;
 
@@ -31,6 +32,15 @@ pub enum DialogOutcome {
         is_r15: bool,
     },
     ApplyMigration(Vec<(Ref, MigrationChoice)>),
+    FetchExistingAnimations {
+        group_id: Option<u64>,
+    },
+    SubmitPublishToRoblox {
+        title: String,
+        description: String,
+        group_id: Option<u64>,
+        overwrite_asset_id: Option<u64>,
+    },
 }
 
 /// Exact `Components/StartScreen`:
@@ -782,6 +792,10 @@ pub fn show_active_dialog(
             );
         }
 
+        ActiveDialog::PublishToRoblox(ref mut ps) => {
+            show_publish_to_roblox_window(ctx, ps, theme, &mut outcome, &mut close_dialog);
+        }
+
         ActiveDialog::InProgress { text, cancellable } => {
             egui::Window::new("Please Wait")
                 .title_bar(false)
@@ -814,6 +828,379 @@ pub fn show_active_dialog(
     }
 
     outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_publish_to_roblox_window(
+    ctx: &Context,
+    ps: &mut PublishToRobloxState,
+    theme: &AceTheme,
+    outcome: &mut DialogOutcome,
+    close_dialog: &mut bool,
+) {
+    let uploading = matches!(ps.status, PublishStatus::Uploading);
+    if uploading || ps.loading_creators || ps.loading_existing {
+        ctx.request_repaint();
+    }
+
+    let mut open = true;
+    egui::Window::new("Asset Configuration — Publish Animation")
+        .collapsible(false)
+        .resizable(false)
+        .open(&mut open)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(440.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_min_width(420.0);
+
+            // Success view (mirrors Studio's Asset Configuration completion screen)
+            if let PublishStatus::Succeeded {
+                asset_id,
+                revision_id,
+                ref mut copied,
+            } = ps.status
+            {
+                let uri = format!("rbxassetid://{asset_id}");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("✔")
+                            .color(Color32::from_rgb(80, 210, 120))
+                            .size(18.0)
+                            .strong(),
+                    );
+                    let heading = match revision_id {
+                        Some(v) if ps.overwrite_mode => {
+                            format!("Successfully updated animation (version {v})")
+                        }
+                        _ => "Successfully submitted animation!".to_string(),
+                    };
+                    ui.label(
+                        RichText::new(heading)
+                            .color(theme.dialog_text)
+                            .size(14.0)
+                            .strong(),
+                    );
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("ID:").color(theme.dimmed_text));
+                    let mut id_str = asset_id.to_string();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut id_str)
+                            .desired_width(140.0)
+                            .interactive(true),
+                    );
+                    if ui.button("Copy ID").clicked() {
+                        ctx.copy_text(asset_id.to_string());
+                        *copied = true;
+                    }
+                    if ui.button("Copy rbxassetid://").clicked() {
+                        ctx.copy_text(uri.clone());
+                        *copied = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&uri)
+                        .monospace()
+                        .small()
+                        .color(theme.dimmed_text),
+                );
+                if *copied {
+                    ui.label(
+                        RichText::new("Copied to clipboard")
+                            .small()
+                            .color(Color32::from_rgb(80, 210, 120)),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Close").color(Color32::WHITE))
+                                .fill(theme.accent)
+                                .min_size(Vec2::new(88.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        *close_dialog = true;
+                    }
+                });
+                return;
+            }
+
+            if uploading {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(18.0);
+                    ui.spinner();
+                    ui.add_space(10.0);
+                    let verb = if ps.overwrite_mode {
+                        "Updating animation on Roblox..."
+                    } else {
+                        "Publishing animation to Roblox..."
+                    };
+                    ui.label(RichText::new(verb).color(theme.dialog_text));
+                    ui.add_space(18.0);
+                });
+                return;
+            }
+
+            if !ps.signed_in {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(65, 45, 22))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "You are not signed in. Sign in via the Account menu to publish animations to Roblox.",
+                            )
+                            .color(Color32::from_rgb(255, 215, 140))
+                            .small(),
+                        );
+                    });
+                ui.add_space(8.0);
+            }
+
+            // Mode toggle: Create New vs Overwrite Existing
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(!ps.overwrite_mode, "Create New")
+                    .clicked()
+                {
+                    ps.overwrite_mode = false;
+                }
+                if ui
+                    .selectable_label(ps.overwrite_mode, "Overwrite Existing...")
+                    .clicked()
+                {
+                    ps.overwrite_mode = true;
+                }
+            });
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Creator selector (Me + user's groups)
+            let selected_label = ps
+                .creators
+                .get(ps.creator_index)
+                .map(|c| c.label.as_str())
+                .unwrap_or("Me");
+
+            egui::Grid::new("ace_publish_form_grid")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Title").color(theme.dialog_text));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ps.title)
+                            .char_limit(50)
+                            .desired_width(310.0)
+                            .hint_text("Animation name"),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Description").color(theme.dialog_text));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut ps.description)
+                            .char_limit(1000)
+                            .desired_rows(3)
+                            .desired_width(310.0)
+                            .hint_text("Optional description"),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("Creator").color(theme.dialog_text));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("ace_publish_creator")
+                            .width(270.0)
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, creator) in ps.creators.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut ps.creator_index,
+                                        idx,
+                                        &creator.label,
+                                    );
+                                }
+                            });
+                        if ps.loading_creators {
+                            ui.spinner();
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            let current_group = ps
+                .creators
+                .get(ps.creator_index)
+                .and_then(|c| c.group_id);
+
+            // Overwrite Existing picker + direct Asset ID input
+            if ps.overwrite_mode {
+                if ps.signed_in
+                    && !ps.loading_existing
+                    && ps.existing_loaded_for != Some(current_group)
+                {
+                    ps.loading_existing = true;
+                    ps.existing_loaded_for = Some(current_group);
+                    ps.existing_error = None;
+                    *outcome = DialogOutcome::FetchExistingAnimations {
+                        group_id: current_group,
+                    };
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Target Asset ID").color(theme.dialog_text));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ps.existing_asset_id_text)
+                            .desired_width(210.0)
+                            .hint_text("123456789 or rbxassetid://..."),
+                    );
+                    if ps.signed_in && !ps.loading_existing && ui.small_button("Refresh").clicked() {
+                        ps.loading_existing = true;
+                        ps.existing_loaded_for = Some(current_group);
+                        ps.existing_error = None;
+                        *outcome = DialogOutcome::FetchExistingAnimations {
+                            group_id: current_group,
+                        };
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ps.existing_filter)
+                            .desired_width(390.0)
+                            .hint_text("Filter existing animations..."),
+                    );
+                });
+                ui.add_space(4.0);
+
+                egui::Frame::NONE
+                    .fill(theme.timeline_bg)
+                    .stroke(Stroke::new(1.0, theme.border))
+                    .corner_radius(3.0)
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_width(398.0);
+                        ui.set_min_height(110.0);
+                        if ps.loading_existing {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Loading existing animations...")
+                                        .small()
+                                        .color(theme.dimmed_text),
+                                );
+                            });
+                        } else if let Some(err) = &ps.existing_error {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(235, 110, 110)),
+                            );
+                        } else if ps.existing_animations.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "No existing animations found for this creator. You can still enter an Asset ID above.",
+                                )
+                                .small()
+                                .color(theme.dimmed_text),
+                            );
+                        } else {
+                            let filter = ps.existing_filter.trim().to_ascii_lowercase();
+                            let parsed_cur = crate::anim_editor::publish::parse_animation_asset_id(
+                                &ps.existing_asset_id_text,
+                            );
+                            egui::ScrollArea::vertical()
+                                .max_height(120.0)
+                                .show(ui, |ui| {
+                                    for item in &ps.existing_animations {
+                                        if !filter.is_empty()
+                                            && !item.name.to_ascii_lowercase().contains(&filter)
+                                            && !item.id.to_string().contains(&filter)
+                                        {
+                                            continue;
+                                        }
+                                        let selected = parsed_cur == Some(item.id);
+                                        let row = format!("{}  ({})", item.name, item.id);
+                                        if ui.selectable_label(selected, row).clicked() {
+                                            ps.existing_asset_id_text = item.id.to_string();
+                                            if ps.title.trim().is_empty()
+                                                || ps.title == DEFAULT_ANIMATION_NAME
+                                            {
+                                                ps.title = item.name.clone();
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            }
+
+            if let PublishStatus::Failed(ref err) = ps.status {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(err)
+                        .color(Color32::from_rgb(240, 100, 100))
+                        .small(),
+                );
+            }
+
+            let parsed_overwrite = if ps.overwrite_mode {
+                crate::anim_editor::publish::parse_animation_asset_id(&ps.existing_asset_id_text)
+            } else {
+                None
+            };
+            let title_ok = !ps.title.trim().is_empty();
+            let overwrite_ok = !ps.overwrite_mode || parsed_overwrite.is_some();
+            let can_submit = ps.signed_in && title_ok && overwrite_ok;
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let submit_label = if ps.overwrite_mode {
+                    "Overwrite"
+                } else {
+                    "Submit"
+                };
+                if ui
+                    .add_enabled(
+                        can_submit,
+                        egui::Button::new(RichText::new(submit_label).color(Color32::WHITE))
+                            .fill(theme.accent)
+                            .min_size(Vec2::new(96.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    ps.status = PublishStatus::Uploading;
+                    *outcome = DialogOutcome::SubmitPublishToRoblox {
+                        title: ps.title.trim().to_string(),
+                        description: ps.description.trim().to_string(),
+                        group_id: current_group,
+                        overwrite_asset_id: parsed_overwrite,
+                    };
+                }
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(Vec2::new(80.0, 26.0)))
+                    .clicked()
+                {
+                    *close_dialog = true;
+                }
+            });
+        });
+
+    if !open && !uploading {
+        *close_dialog = true;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

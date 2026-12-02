@@ -124,13 +124,22 @@ impl GpuCaps {
         }
     }
 
+    /// Whether the adapter supports storage buffers in shaders (OpenGL 4.0 /
+    /// WebGL2 / Intel HD 4000 report 0; storage buffers require OpenGL 4.3+).
+    pub fn storage_buffers(&self) -> bool {
+        self.limits.max_storage_buffers_per_shader_stage > 0
+    }
+
     /// The renderer's main pass binds 13 + 3 + 2 textures in one stage; under
     /// 24 (OpenGL's 16) it drops the local light shadow atlas, the scene
     /// probe's blend target and the BRDF table (render.rs REDUCED_BINDINGS).
     /// OpenGL also numbers texture units across every group of a pipeline
-    /// layout, whatever the stage, with 16 in all.
+    /// layout, whatever the stage, with 16 in all. Adapters without storage
+    /// buffers (OpenGL 4.0) also use reduced bindings to drop `lshadow_slots`.
     pub fn reduced_bindings(&self) -> bool {
-        self.backend == wgpu::Backend::Gl || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+        self.backend == wgpu::Backend::Gl
+            || self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+            || !self.storage_buffers()
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -141,6 +150,10 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self.weak_reason().is_some() {
+            return false;
+        }
         self.backend != wgpu::Backend::Gl
     }
 
@@ -149,6 +162,7 @@ impl GpuCaps {
         self.downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.limits.max_compute_workgroups_per_dimension > 0
             && self.limits.max_compute_invocations_per_workgroup >= 64
+            && self.storage_buffers()
     }
 
 
@@ -167,16 +181,23 @@ impl GpuCaps {
                 return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            return 32 * 1024 * 1024;
+        }
         texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
     }
 
     /// Starting maximum dimension for uploaded part textures before budget
     /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
     pub fn initial_texture_max_dim(&self) -> u32 {
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            return 256;
+        }
+        // A phone shares one memory heap with the driver and the app. A
+        // 512 px cap avoids one 2K/4K decal reserving tens of MiB with mips.
         if cfg!(any(target_os = "android", target_os = "ios")) || self.is_low_vram() {
-            // A phone shares one memory heap with the driver and the app.
-            // 512 px still covers the UI's ordinary images without letting a
-            // single 2K/4K decal reserve tens of MiB including its mip chain.
             512
         } else {
             u32::MAX
@@ -186,6 +207,10 @@ impl GpuCaps {
     /// Why this adapter runs in weak-GPU mode, if it does (before the
     /// RUSTUDIO_LOWEND override).
     pub fn weak_reason(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        if rustudio_core::rustudio_settings::mobile_ui() {
+            return Some("mobile browser memory budget".into());
+        }
         if self.device_type == wgpu::DeviceType::Cpu {
             return Some("software adapter".into());
         }
@@ -243,7 +268,16 @@ pub(crate) fn texture_vram_budget_for(
             share.min(headroom).max(floor)
         }
         Some(v) => (v * 35 / 100).clamp(256 * MIB, 4096 * MIB),
-        None => if weak { 384 * MIB } else { 2048 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 96 * MIB } else { 512 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 384 * MIB } else { 2048 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -265,7 +299,16 @@ pub(crate) fn gui_vram_budget_for(
             (v / 8).clamp(128 * MIB, 2048 * MIB)
         }
         Some(v) => (v / 10).clamp(192 * MIB, 2048 * MIB),
-        None => if weak { 256 * MIB } else { 1024 * MIB },
+        None => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                if weak { 64 * MIB } else { 256 * MIB }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if weak { 256 * MIB } else { 1024 * MIB }
+            }
+        }
     };
     bytes.min(usize::MAX as u64) as usize
 }
@@ -299,6 +342,13 @@ pub fn gui_vram_budget() -> usize {
 /// 2026-11-2x device-lost reports): there the copies keep to 64 MiB, the
 /// cap the port ran with before, unless `RUSTUDIO_GUI_VRAM_MB` says more.
 pub fn world_gui_mips_budget() -> usize {
+    #[cfg(target_arch = "wasm32")]
+    if rustudio_core::rustudio_settings::weak_gpu() {
+        // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
+        // process Jetsam limits; skip duplicate mipmapped copies of world GUI /
+        // particle textures and sample the base textures directly instead.
+        return 0;
+    }
     let b = gui_vram_budget();
     if b == usize::MAX {
         return usize::MAX;
@@ -486,18 +536,48 @@ pub fn depth_sample_type(device: &wgpu::Device) -> wgpu::TextureSampleType {
     }
 }
 
+/// Devices whose uniform buffer binding limit is under 40 KiB (e.g. WebGL2 on
+/// iOS Safari / Apple GPU where `GL_MAX_UNIFORM_BLOCK_SIZE = 16384`) pack
+/// `mat_params` into 960 vec4s (15,360 B): 128 material layers + 32² detile
+/// noise + 32² Wang tile, instead of 2560 vec4s (40,960 B).
+pub fn compact_mat_params(device: &wgpu::Device) -> bool {
+    device.limits().max_uniform_buffer_binding_size < 2560 * 16
+}
+
 /// `src` for this device: unchanged except on OpenGL, where its depth
 /// textures become float ones ([`depth_as_float`]) and each texture keeps
 /// one sampler (GLSL combines them; naga refuses a texture sampled with two
 /// in one entry point): the materials' low-quality sampler (anisotropy 2)
 /// becomes the studs sampler.
 pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
-    if depth_loads_as_float(device) { gl_shader(src) } else { src.to_owned() }
+    let mut out = if depth_loads_as_float(device) { gl_shader(src) } else { src.to_owned() };
+    if device.limits().max_storage_buffers_per_shader_stage == 0 {
+        out = out
+            .replace(
+                "f32(textureNumLevels(sky_tex))",
+                "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
+            )
+            .replace(
+                "f32(textureNumLevels(indoor_tex))",
+                "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
+            );
+    }
+    out
 }
 
-/// [`shader_for`]'s OpenGL rewrite.
+/// [`shader_for`]'s OpenGL rewrite: depth textures become float textures,
+/// low-quality material sampling reuses `studs_sampler`, and multisampled
+/// textures / `@builtin(sample_index)` are lowered to single-sample because
+/// OpenGL / WebGL2 devices never use sampled MSAA (`sampled_msaa() == false`)
+/// and WebGL2 contexts often lack `MULTISAMPLED_SHADING`.
 pub fn gl_shader(src: &str) -> String {
-    depth_as_float(src).replace(", low_material_sampler,", ", studs_sampler,")
+    depth_as_float(src)
+        .replace(", low_material_sampler,", ", studs_sampler,")
+        .replace("texture_multisampled_2d<f32>", "texture_2d<f32>")
+        .replace(", @builtin(sample_index) s: u32", "")
+        .replace("vec2<i32>(p.xy), i32(s)", "vec2<i32>(p.xy), 0")
+        .replace("textureLoad(ssao_depth_ms, pixel, i)", "textureLoad(ssao_depth_ms, pixel, 0)")
+        .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
 }
 
 /// Rewrite WGSL's depth textures as float textures: `texture_depth_2d` ->
@@ -571,6 +651,36 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
+/// Pop a wgpu error scope without deadlocking `BrowserWebGpu`.
+///
+/// On native backends and WebGL2 (`wgpu-core`), `scope.pop()` resolves on the
+/// first poll. On `BrowserWebGpu`, `GPUDevice.popErrorScope()` returns a JS
+/// Promise that cannot resolve while the main thread blocks, so we hand pending
+/// scopes to `spawn_local` and log any error asynchronously.
+pub fn pop_error_scope(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        block_on(scope.pop())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::future::Future as _;
+        let mut fut = Box::pin(scope.pop());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(err) => err,
+            std::task::Poll::Pending => {
+                rustudio_core::task::spawn_local(async move {
+                    if let Some(err) = fut.await {
+                        log::error!("wgpu async error scope: {err}");
+                    }
+                });
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,6 +709,14 @@ mod tests {
         assert!(out.contains("var depth_tex: texture_2d<f32>;"));
         assert!(out.contains("var ms: texture_multisampled_2d<f32>;"));
         assert!(out.contains("textureLoad(depth_tex, p, 0).x + textureLoad( ms, max(p, vec2<i32>(0)), i32(1)).x + textureLoad(other, p, 0).x;"), "{out}");
+    }
+
+    #[test]
+    fn gl_shader_strips_multisampled_shading() {
+        let out = gl_shader(include_str!("shader.wgsl"));
+        assert!(!out.contains("sample_index"), "gl_shader left @builtin(sample_index) in WGSL");
+        assert!(!out.contains("texture_multisampled_2d"), "gl_shader left texture_multisampled_2d in WGSL");
+        assert!(!out.contains("texture_depth_multisampled_2d"), "gl_shader left texture_depth_multisampled_2d in WGSL");
     }
 
     #[test]

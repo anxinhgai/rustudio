@@ -991,6 +991,8 @@ pub struct WorldGuiPass {
     /// The frame's local lights (render.rs lights_buf) and how many.
     pub lights: wgpu::Buffer,
     pub n_lights: u32,
+    /// Whether bindings 5/6/7 use storage buffers (`false` on OpenGL 4.0 / Intel HD 4000).
+    storage_buffers: bool,
     /// Vertex / index buffers kept from frame to frame, grown as needed
     /// (Studio's particle buffer is one 4 MB dynamic vertex buffer).
     bufs: [Option<wgpu::Buffer>; 5],
@@ -1018,6 +1020,32 @@ pub struct WorldGuiPass {
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const FX_BUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 
+/// Uniform-array capacities when the adapter has no storage buffers (OpenGL 4.0):
+/// 64 Glass entries (4096 B) and 64 vec4<u32> = 256 u32 glass indices (1024 B).
+const UNIFORM_MAX_GLASS: usize = 64;
+const UNIFORM_MAX_GLASS_IDX: usize = 64 * 4;
+
+fn ensure_fixed_uniform_buf(device: &wgpu::Device, slot: &mut Option<wgpu::Buffer>, size: usize) -> usize {
+    if let Some(existing) = slot.as_ref() {
+        return existing.size() as usize;
+    }
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("world gui / effects uniform"),
+        size: size as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+        crate::gpu_health::mark_oom("world gui / effects uniform", &err.to_string());
+        0
+    } else {
+        let cap = buf.size() as usize;
+        *slot = Some(buf);
+        cap
+    }
+}
+
 struct DepthBinding {
     views: [wgpu::TextureView; 3],
     buffers: [wgpu::Buffer; 3],
@@ -1040,37 +1068,22 @@ enum Kind {
     Sparkles,
 }
 
-/// Copies `data` into `target` through the staging belt. Nothing is copied
-/// when the belt's buffer can't be mapped: wgpu destroys every buffer once
-/// the device is lost (a phone's driver reclaiming the GPU after an
-/// out-of-memory, Android crash report 2026-11-24), and
-/// `StagingBelt::write_buffer` panics on one ("Failed to get mapped range
-/// for staging belt buffer") in the frame the loss is reported, before the
-/// frame's watch can end the run in order (src/android gpu_watch). The
-/// loss is marked (`gpu_health::mark_lost`) and the frame draws stale data,
-/// which the watch replaces with the recovery screen.
 fn stage(
     staging: &mut wgpu::util::StagingBelt,
+    queue: &wgpu::Queue,
+    direct_queue: bool,
     target: &wgpu::Buffer,
     encoder: &mut wgpu::CommandEncoder,
     data: &[u8],
 ) {
-    let Some(size) = wgpu::BufferSize::new(data.len() as u64) else { return };
-    if crate::gpu_health::lost().is_some() {
+    if direct_queue {
+        if !data.is_empty() {
+            queue.write_buffer(target, 0, data);
+        }
         return;
     }
-    let slice = staging.allocate(size, wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("non-zero"));
-    match slice.get_mapped_range_mut() {
-        Ok(mut view) => {
-            view.copy_from_slice(data);
-            drop(view);
-            encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, 0, size.get());
-        }
-        Err(e) => {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| log::error!(target: "rustudio::gpu", "world GUI upload: staging buffer can't be mapped ({e}); the world GUIs and effects stop drawing"));
-            crate::gpu_health::mark_lost(format!("GPU buffers are gone (staging buffer can't be mapped: {e})"));
-        }
+    if let Some(size) = wgpu::BufferSize::new(data.len() as u64) {
+        staging.write_buffer(encoder, target, 0, size).copy_from_slice(data);
     }
 }
 
@@ -1122,7 +1135,7 @@ fn ensure_buf(
             usage: usage | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
             crate::gpu_health::mark_oom("world gui / effects", &err.to_string());
             None
         } else {
@@ -1168,6 +1181,8 @@ fn ensure_buf(
 /// Writes `data` into an already-sized buffer `slot` (see [`ensure_buf`]).
 fn fill_existing(
     staging: &mut wgpu::util::StagingBelt,
+    queue: &wgpu::Queue,
+    direct_queue: bool,
     encoder: &mut wgpu::CommandEncoder,
     slot: &Option<wgpu::Buffer>,
     data: &[u8],
@@ -1176,7 +1191,7 @@ fn fill_existing(
         return;
     }
     if let Some(b) = slot {
-        stage(staging, b, encoder, data);
+        stage(staging, queue, direct_queue, b, encoder, data);
     }
 }
 
@@ -1301,7 +1316,31 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
 
 impl WorldGuiPass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat, samples: u32) -> Self {
-        let source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
+        let storage_buffers = device.limits().max_storage_buffers_per_shader_stage > 0;
+        let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
+        if !storage_buffers {
+            source = source
+                .replace(
+                    "@group(0) @binding(5) var<storage, read> lights: array<Light>;",
+                    "@group(0) @binding(5) var<uniform> lights: array<Light, 64>;",
+                )
+                .replace(
+                    "@group(0) @binding(6) var<storage, read> glass: array<Glass>;",
+                    "@group(0) @binding(6) var<uniform> glass: array<Glass, 64>;",
+                )
+                .replace(
+                    "@group(0) @binding(7) var<storage, read> glass_idx: array<u32>;",
+                    "@group(0) @binding(7) var<uniform> glass_idx: array<vec4<u32>, 64>;",
+                )
+                .replace(
+                    "let n = u32(tone.amb.w);",
+                    "let n = min(u32(tone.amb.w), 64u);",
+                )
+                .replace(
+                    "let g = glass[glass_idx[list.x + i]];",
+                    "let slot = list.x + i; if (slot >= 256u) { break; } let gi = glass_idx[slot >> 2u][slot & 3u]; if (gi >= 64u) { continue; } let g = glass[gi];",
+                );
+        }
         let source = crate::gpu_caps::shader_for(device, &source);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("world gui"),
@@ -1317,6 +1356,11 @@ impl WorldGuiPass {
                 .into(),
             ),
         });
+        let fx_buf_binding = if storage_buffers {
+            wgpu::BufferBindingType::Storage { read_only: true }
+        } else {
+            wgpu::BufferBindingType::Uniform
+        };
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("world gui depth"),
             entries: &[
@@ -1355,16 +1399,16 @@ impl WorldGuiPass {
                 // The frame's local lights (render.rs lights_buf).
                 wgpu::BindGroupLayoutEntry {
                     binding: 5, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
                 // Effects: the glass in view, and each effect's list of it.
                 wgpu::BindGroupLayoutEntry {
                     binding: 6, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 7, visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None,
+                    ty: wgpu::BindingType::Buffer { ty: fx_buf_binding, has_dynamic_offset: false, min_binding_size: None }, count: None,
                 },
             ],
         });
@@ -1620,8 +1664,16 @@ impl WorldGuiPass {
         let fx_out = full("world gui effects out", "fs_out", HDR_FORMAT);
         let no_lights = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("effects no lights"),
-            size: std::mem::size_of::<crate::render::LightRaw>() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
+            size: if storage_buffers {
+                std::mem::size_of::<crate::render::LightRaw>() as u64
+            } else {
+                (crate::render::UNIFORM_MAX_LIGHTS * std::mem::size_of::<crate::render::LightRaw>()) as u64
+            },
+            usage: if storage_buffers {
+                wgpu::BufferUsages::STORAGE
+            } else {
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
             mapped_at_creation: false,
         });
         let white = {
@@ -1663,6 +1715,7 @@ impl WorldGuiPass {
             hdr_sparkles_pipeline,
             lights: no_lights,
             n_lights: 0,
+            storage_buffers,
             bufs: Default::default(),
             glass: Default::default(),
             tex_groups: Default::default(),
@@ -1744,11 +1797,15 @@ impl WorldGuiPass {
         }
     }
 
-    /// Evicts least-recently-used mipmap copies (not used on the current frame)
-    /// until `need` bytes fit within `world_gui_mips_budget()`.
+    /// Evicts least-recently-used mipmap copies that have been idle for at
+    /// least ~2 seconds until `need` bytes fit within `world_gui_mips_budget()`.
+    /// Avoiding eviction of textures used in the last couple seconds prevents
+    /// frame-to-frame GPU allocation/destruction thrashing when the visible
+    /// working set exceeds the mip budget (overflow textures sample mip 0 directly).
     fn evict_mips_for(&mut self, need: usize) {
+        const LRU_MIN_IDLE_FRAMES: u64 = 120;
         let budget = crate::gpu_caps::world_gui_mips_budget();
-        if budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
+        if budget == 0 || budget == usize::MAX || self.mips_vram_bytes().saturating_add(need) <= budget {
             return;
         }
         let target = budget.saturating_sub(need);
@@ -1756,7 +1813,7 @@ impl WorldGuiPass {
         let mut candidates: Vec<(u64, usize, wgpu::Texture)> = self
             .mips
             .iter()
-            .filter(|(_, (_, _, used, _))| *used < cur)
+            .filter(|(_, (_, _, used, _))| cur.saturating_sub(*used) >= LRU_MIN_IDLE_FRAMES)
             .map(|(k, (copy, _, used, _))| (*used, mip_tex_bytes(copy), k.clone()))
             .collect();
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
@@ -1787,6 +1844,9 @@ impl WorldGuiPass {
     }
 
     fn mipped(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture, revision: TextureRevision) -> wgpu::TextureView {
+        if crate::gpu_caps::world_gui_mips_budget() == 0 {
+            return tex.create_view(&Default::default());
+        }
         let frame = self.frame;
         let mut dirty = None;
         let reuse = if let Some((copy, view, used, last)) = self.mips.get_mut(tex) {
@@ -1839,7 +1899,7 @@ impl WorldGuiPass {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
                         view_formats: &[],
                     });
-                    if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+                    if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
                         crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
                         return tex.create_view(&Default::default());
                     }
@@ -1895,7 +1955,11 @@ impl WorldGuiPass {
         u.extend(f.vp.iter().flatten().copied());
         u.extend(f.cam);
         let mut amb = f.light[0];
-        amb[3] = self.n_lights as f32;
+        amb[3] = if self.storage_buffers {
+            self.n_lights as f32
+        } else {
+            self.n_lights.min(crate::render::UNIFORM_MAX_LIGHTS as u32) as f32
+        };
         u.extend(amb);
         u.extend(f.light[1]);
         u.extend(f.light[2]);
@@ -1953,7 +2017,8 @@ impl WorldGuiPass {
                     (t, Some(g))
                 }
             };
-            let mipped = tex.size().width.max(tex.size().height) > 1;
+            let mipped = tex.size().width.max(tex.size().height) > 1
+                && crate::gpu_caps::world_gui_mips_budget() > 0;
             let revision = if let Some(generation) = native_gen {
                 TextureRevision::Native(generation)
             } else if id == egui::TextureId::default() {
@@ -1997,6 +2062,9 @@ impl WorldGuiPass {
                         let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
                         let source = tex.clone();
                         let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                            // (GPU objects drop before the hold: render_thread::quiesce)
+                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                            let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
                             let size = source.size();
                             let key = mip_copy_key(size.width, size.height);
                             let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -2010,7 +2078,7 @@ impl WorldGuiPass {
                                 usage: key.usage,
                                 view_formats: &[],
                             });
-                            if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+                            if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
                                 crate::gpu_health::mark_oom("world gui effect texture", &err.to_string());
                                 return;
                             }
@@ -2041,7 +2109,7 @@ impl WorldGuiPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                 ],
             });
-            if crate::gpu_caps::block_on(val.pop()).is_some() {
+            if crate::gpu_caps::pop_error_scope(val).is_some() {
                 return Some(this.white.clone());
             }
             this.tex_groups.insert((id, wrap), (tex, bg.clone(), frame));
@@ -2088,13 +2156,37 @@ impl WorldGuiPass {
         let st = wgpu::BufferUsages::STORAGE;
         let (v, i) = (wgpu::BufferUsages::VERTEX, wgpu::BufferUsages::INDEX);
         let pad = [FxGlass::default()];
-        let raw_glass: &[u8] = bytemuck::cast_slice(if f.glass.is_empty() { &pad } else { &f.glass });
-        let raw_glass_idx: &[u8] = bytemuck::cast_slice(if f.glass_idx.is_empty() { &[0u32][..] } else { &f.glass_idx });
+        let mut uniform_glass = [FxGlass::default(); UNIFORM_MAX_GLASS];
+        let mut uniform_glass_idx = [0u32; UNIFORM_MAX_GLASS_IDX];
+        let (raw_glass, raw_glass_idx): (&[u8], &[u8]) = if self.storage_buffers {
+            (
+                bytemuck::cast_slice(if f.glass.is_empty() { &pad } else { &f.glass }),
+                bytemuck::cast_slice(if f.glass_idx.is_empty() { &[0u32][..] } else { &f.glass_idx }),
+            )
+        } else {
+            let n_glass = f.glass.len().min(UNIFORM_MAX_GLASS);
+            uniform_glass[..n_glass].copy_from_slice(&f.glass[..n_glass]);
+            let n_idx = f.glass_idx.len().min(UNIFORM_MAX_GLASS_IDX);
+            uniform_glass_idx[..n_idx].copy_from_slice(&f.glass_idx[..n_idx]);
+            (
+                bytemuck::cast_slice(&uniform_glass),
+                bytemuck::cast_slice(&uniform_glass_idx),
+            )
+        };
         let (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap) = {
             let [g0, g1] = &mut self.glass;
             let [b0, b1, b2, b3, b4] = &mut self.bufs;
-            let g0_cap = ensure_buf(device, g0, st, raw_glass.len());
-            let g1_cap = ensure_buf(device, g1, st, raw_glass_idx.len());
+            let (g0_cap, g1_cap) = if self.storage_buffers {
+                (
+                    ensure_buf(device, g0, st, raw_glass.len()),
+                    ensure_buf(device, g1, st, raw_glass_idx.len()),
+                )
+            } else {
+                (
+                    ensure_fixed_uniform_buf(device, g0, raw_glass.len()),
+                    ensure_fixed_uniform_buf(device, g1, raw_glass_idx.len()),
+                )
+            };
             let (b0_cap, b1_cap) = if indices.is_empty() {
                 (0, 0)
             } else {
@@ -2108,7 +2200,9 @@ impl WorldGuiPass {
             let b4_cap = ensure_buf(device, b4, v, std::mem::size_of_val(f.particles.as_slice()));
             (g0_cap, g1_cap, b0_cap, b1_cap, b2_cap, b3_cap, b4_cap)
         };
-        if g0_cap < std::mem::size_of::<FxGlass>() || g1_cap < std::mem::size_of::<u32>() {
+        let min_g0 = if self.storage_buffers { std::mem::size_of::<FxGlass>() } else { raw_glass.len() };
+        let min_g1 = if self.storage_buffers { std::mem::size_of::<u32>() } else { raw_glass_idx.len() };
+        if g0_cap < min_g0 || g1_cap < min_g1 {
             return None;
         }
         let glass_bytes: &[u8] = if raw_glass.len() <= g0_cap && raw_glass_idx.len() <= g1_cap {
@@ -2158,6 +2252,14 @@ impl WorldGuiPass {
         if draws.is_empty() {
             return None;
         }
+        // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
+        // `Validation failure.` when a `StagingBelt` encodes multiple
+        // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
+        // chunk and schedules `map_buffer_on_submit`. Use `queue.write_buffer`
+        // directly on `wasm32` (zero mapped staging chunks, also lower VRAM).
+        let direct_queue = cfg!(target_arch = "wasm32");
+        let queue = &rs.queue;
+        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
         let vert_bytes: &[u8] = bytemuck::cast_slice(&vertices[..gui_v_count]);
         let idx_bytes: &[u8] = bytemuck::cast_slice(&indices[..gui_i_count]);
         let strip_bytes: &[u8] = bytemuck::cast_slice(&f.strips[..strip_v_count]);
@@ -2165,14 +2267,16 @@ impl WorldGuiPass {
         let part_bytes: &[u8] = bytemuck::cast_slice(&f.particles[..part_count]);
         {
             let _scope = rustudio_core::bench::scope("fx_tone_write");
-            stage(&mut self.staging, &self.tone_buf, encoder, bytemuck::cast_slice(&u));
+            stage(&mut self.staging, queue, direct_queue, &self.tone_buf, encoder, bytemuck::cast_slice(&u));
         }
         let glass_upload = rustudio_core::bench::scope("fx_glass_upload");
         // (storage bindings can't be empty)
-        let [g0, g1] = &self.glass;
-        fill_existing(&mut self.staging, encoder, g0, glass_bytes);
-        fill_existing(&mut self.staging, encoder, g1, glass_idx_bytes);
-        let (Some(g0), Some(g1)) = (&self.glass[0], &self.glass[1]) else { return None };
+        if !glass_bytes.is_empty() {
+            stage(&mut self.staging, queue, direct_queue, g0, encoder, glass_bytes);
+        }
+        if !glass_idx_bytes.is_empty() {
+            stage(&mut self.staging, queue, direct_queue, g1, encoder, glass_idx_bytes);
+        }
         drop(glass_upload);
         let views = [depth, &self.sun_atlas, &self.sun_grid];
         let buffers = [&self.lights, g0, g1];
@@ -2206,13 +2310,15 @@ impl WorldGuiPass {
         let [b0, b1, b2, b3, b4] = &self.bufs;
         if !indices.is_empty() {
             let _upload = rustudio_core::bench::scope("gui_world_mesh_upload");
-            fill_existing(&mut self.staging, encoder, b0, vert_bytes);
-            fill_existing(&mut self.staging, encoder, b1, idx_bytes);
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b0, vert_bytes);
+            fill_existing(&mut self.staging, queue, direct_queue, encoder, b1, idx_bytes);
         }
-        fill_existing(&mut self.staging, encoder, b2, strip_bytes);
-        fill_existing(&mut self.staging, encoder, b3, strip_idx_bytes);
-        fill_existing(&mut self.staging, encoder, b4, part_bytes);
-        self.staging.finish_and_recall_on_submit(encoder);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b2, strip_bytes);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b3, strip_idx_bytes);
+        fill_existing(&mut self.staging, queue, direct_queue, encoder, b4, part_bytes);
+        if !direct_queue {
+            self.staging.finish_and_recall_on_submit(encoder);
+        }
         Some(Upload { depth_bg, draws })
     }
 
@@ -2296,7 +2402,7 @@ impl WorldGuiPass {
                 &up,
             );
         }
-        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc.finish()]);
+        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
     }
 
     fn try_alloc_fx_tex(device: &wgpu::Device, size: [u32; 2]) -> Option<([u32; 2], wgpu::TextureView)> {
@@ -2311,7 +2417,7 @@ impl WorldGuiPass {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
-        if let Some(err) = crate::gpu_caps::block_on(oom.pop()) {
+        if let Some(err) = crate::gpu_caps::pop_error_scope(oom) {
             crate::gpu_health::mark_oom("world gui effects buffer", &err.to_string());
             None
         } else {
@@ -2320,16 +2426,18 @@ impl WorldGuiPass {
     }
 
     /// Draws world GUIs and effects into the scene's HDR image `hdr`
-    /// (linear light, before postprocessing), blended in the
+    /// (linear light, before postprocessing), recorded into `enc` (the
+    /// frame's post encoder), blended in the
     /// square root of linear light as Studio blends them: the image is
     /// copied into that space, the effects drawn over it far to near, and
     /// squared back. If VRAM is too tight for the intermediate buffer, falls
     /// back to drawing directly into `hdr` so particles, beams, trails,
-    /// sparkles, and world GUIs keep rendering. False when there were none.
+    /// sparkles, and world GUIs keep rendering.
     #[allow(clippy::too_many_arguments)]
     pub fn effects(
         &mut self,
         rs: &egui_wgpu::RenderState,
+        enc: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         size: [u32; 2],
         depth: &wgpu::TextureView,
@@ -2339,10 +2447,10 @@ impl WorldGuiPass {
         fog: [f32; 4],
         fog_rgb: [f32; 3],
         exposure: f32,
-    ) -> bool {
+    ) {
         let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
         if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
-            return false;
+            return;
         }
         let device = &rs.device;
         self.sync_oom_pressure();
@@ -2366,12 +2474,11 @@ impl WorldGuiPass {
                 }
             }
         }
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui effects") });
         let up = {
             let _b = rustudio_core::bench::scope("fx_upload");
-            self.upload(rs, &mut enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
+            self.upload(rs, enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
         };
-        let Some(up) = up else { return false };
+        let Some(up) = up else { return };
         let _b = rustudio_core::bench::scope("fx_encode");
         let mut step = |label: &str, view: &wgpu::TextureView, f: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2435,13 +2542,7 @@ impl WorldGuiPass {
             });
         }
         drop(step);
-        let commands = {
-            let _b = rustudio_core::bench::scope("fx_finish");
-            enc.finish()
-        };
-        let _b = rustudio_core::bench::scope("fx_submit");
-        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui effects", [commands]);
-        true
+        crate::gpu_timing::mark(enc, "gpu: world gui effects");
     }
 }
 

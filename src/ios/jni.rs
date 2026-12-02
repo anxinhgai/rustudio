@@ -41,11 +41,16 @@ extern "C" fn call_main_job(context: *mut c_void) {
 }
 
 fn run_main_job(job: MainJob) {
-    // A Rust panic must not unwind through UIKit/libdispatch (that aborts
-    // the whole app). A failed bridge operation is an application error,
-    // not a reason to discard the open document.
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-        log::error!("iOS: a UIKit bridge operation panicked; the editor stays open");
+    // Neither a Rust panic nor an NSException may unwind through
+    // UIKit/libdispatch: either terminates the process. In particular a
+    // failed openURL request must leave the sign-in code and document open.
+    let result = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+            log::error!("iOS: a UIKit bridge operation panicked; the editor stays open");
+        }
+    }));
+    if result.is_err() {
+        note_url_error("UIKit raised an exception; the editor stays open and the sign-in code is still valid".into());
     }
 }
 
@@ -229,8 +234,13 @@ pub fn open_url(url: &str) -> Result<()> {
         let options: *mut AnyObject = msg_send![cls(c"NSDictionary"), dictionary];
         let failed = owned.clone();
         let completion = RcBlock::new(move |success: Bool| {
-            if !success.as_bool() {
-                note_url_error(format!("iOS couldn't open {failed}. Return to RusTudio and use “Open the page again”; your sign-in code is still valid."));
+            let result = objc2::exception::catch(std::panic::AssertUnwindSafe(|| {
+                if !success.as_bool() {
+                    note_url_error(format!("iOS couldn't open {failed}. Return to RusTudio and try again; your sign-in code is still valid."));
+                }
+            }));
+            if result.is_err() {
+                note_url_error("UIKit's browser completion raised an exception; the editor stays open".into());
             }
         });
         let _: () = msg_send![

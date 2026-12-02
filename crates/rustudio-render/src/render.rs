@@ -9,11 +9,9 @@ pub mod env_probe_gpu;
 mod sky_env_filter;
 #[path = "vf_render.rs"]
 pub mod vf;
-#[path = "warmup.rs"]
-mod warmup;
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use rustudio_core::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use egui_wgpu::wgpu;
@@ -47,11 +45,15 @@ pub struct LightShadows {
     face_bg: wgpu::BindGroup,
     /// What the atlas holds: static scene generation + the lights; redrawn when it changes.
     key: Option<u64>,
+    /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
+    disabled: bool,
 }
 
 impl LightShadows {
-    fn new(device: &wgpu::Device) -> Self {
-        let side = rustudio_core::mech::LSHADOW_ATLAS;
+    fn new(device: &wgpu::Device, reduced: bool, storage_buffers: bool) -> Self {
+        // Reduced-binding / mobile devices never bind or render the local light
+        // shadow atlas; avoid allocating 50 MB of unused 2048x2048 VRAM.
+        let side = if reduced { 1 } else { rustudio_core::mech::LSHADOW_ATLAS };
         let tex = |label: &str, format, usage| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -81,8 +83,12 @@ impl LightShadows {
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
         let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light shadow slots"),
-            size: (n * (6 * 64 + 16)) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            size: if storage_buffers { (n * (6 * 64 + 16)) as u64 } else { 16 },
+            usage: if storage_buffers {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::COPY_DST
+            },
             mapped_at_creation: false,
         });
         let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -116,7 +122,7 @@ impl LightShadows {
                 }),
             }],
         });
-        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None }
+        Self { moments_view, depth_view, sampler, slots_buf, face_buf, face_layout, face_bg, key: None, disabled: reduced }
     }
 
     /// The six face view-projections of a light: 93° frusta (Studio's
@@ -455,6 +461,10 @@ pub mod gpu_check {
     use super::*;
 
     pub fn build_and_draw(instance: &wgpu::Instance, adapter: &wgpu::Adapter, limits: Option<wgpu::Limits>) {
+        // `render_thread::HELD` is process-global, so parallel tests using
+        // distinct `wgpu::Device`s must serialize their `build_and_draw` calls.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let info = adapter.get_info();
         let limits = limits.unwrap_or_else(|| crate::gpu_caps::required_limits(&adapter.limits()));
         let desc = wgpu::DeviceDescriptor {
@@ -469,6 +479,7 @@ pub mod gpu_check {
         let mut r = Renderer::with_caps(&device, &queue, &caps);
         let rs = egui_wgpu::RenderState {
             adapter: adapter.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             available_adapters: vec![adapter.clone()],
             instance: instance.clone(),
             device: device.clone(),
@@ -500,6 +511,50 @@ pub mod gpu_check {
             ..scene.parts[0].draw
         };
         r.set_item(Ref::new(), vec![empty_draw]);
+        let test_lights: Vec<LightRaw> = (0..70)
+            .map(|i| LightRaw {
+                pos_range: [i as f32, 4.0, 0.0, 12.0],
+                color: [1.0, 0.9, 0.8, 0.0],
+                dir: [0.0, -1.0, 0.0, 0.0],
+                extra: [0.0, 0.0, 0.0, -1.0],
+                surface_u: [0.0; 4],
+                surface_v: [0.0; 4],
+            })
+            .collect();
+        let mut test_fx = crate::world_gui::FxFrame {
+            vp: (proj * view).to_cols_array_2d(),
+            cam: [cam.x, cam.y, cam.z, 0.0],
+            right: [1.0, 0.0, 0.0, 0.0],
+            cam_back: [0.0, 0.0, 1.0, 0.0],
+            light: [[0.2, 0.2, 0.2, 0.0], [0.3, 0.3, 0.3, 0.0], [1.0, 1.0, 1.0, 0.0], [0.1, 0.1, 0.1, 0.0]],
+            glass: vec![crate::world_gui::FxGlass {
+                x: [1.0, 0.0, 0.0, 2.0],
+                y: [0.0, 1.0, 0.0, 2.0],
+                z: [0.0, 0.0, 1.0, 2.0],
+                pos: [0.0, 2.0, 5.0, 0.5],
+            }],
+            glass_idx: vec![0],
+            ..Default::default()
+        };
+        test_fx.push_particles(
+            egui::TextureId::default(),
+            &[crate::world_gui::FxParticle {
+                centre: [0.0, 2.0, 0.0],
+                zoffset: 0.0,
+                e1: [1.0, 0.0, 0.0],
+                soft: 0.0,
+                e2: [0.0, 1.0, 0.0],
+                blend: 0.0,
+                uv0: [0.0, 0.0],
+                uv1: [0.0, 0.0],
+                cell: [1.0, 1.0],
+                color: [255, 255, 255, 255],
+                look: [0.0, 1.0, 1.0, 1.0],
+                check: [0.0; 3],
+                glass: [0, 1],
+            }],
+        );
+        globals.params[0] = test_lights.len() as f32;
         for quality in [None, Some(crate::quality::Profile::at(1)), Some(crate::quality::Profile::at(17))] {
             let frame = Frame {
                 globals,
@@ -507,7 +562,7 @@ pub mod gpu_check {
                 quality,
                 cull_view_proj: proj * view,
                 fov_y: 1.0,
-                lights: &[],
+                lights: &test_lights,
                 shadows: true,
                 sun_cascades: cascades,
                 overlay: &[],
@@ -524,6 +579,8 @@ pub mod gpu_check {
                 probe: None,
             };
             r.render(&rs, [320, 180], &frame);
+            r.draw_world_gui(&rs, (0, None), &[], Some(&test_fx), None);
+            r.finish_frame(&rs);
         }
         // The env probe's faces and a ViewportFrame: drawn with the startup
         // pipelines into their own targets, so their sample counts must
@@ -548,6 +605,7 @@ pub mod gpu_check {
             probe: Some(probe),
         };
         r.render(&rs, [320, 180], &frame);
+        r.finish_frame(&rs);
         let (layer, part) = (Ref::new(), Ref::new());
         r.set_layer(part, Some(layer));
         r.set_item(part, vec![PartDraw { custom_mesh: None, ..scene.parts[0].draw }]);
@@ -562,19 +620,6 @@ pub mod gpu_check {
         };
         r.render_viewport_frames(&rs, &std::collections::HashMap::from([(layer, req)]));
         assert!(r.vf_texture(layer).is_some(), "the ViewportFrame was not drawn");
-        // The post-processing left to the GUI pass (`postfx_after_gui`):
-        // run by `draw_world_gui` with nothing to draw (owed), by the next
-        // frame when no draw followed, and by `draw_highlights`.
-        r.render_with_gui_after(&rs, [320, 180], true, &frame);
-        assert!(r.postfx_owed, "render left the post to the GUI pass");
-        r.draw_world_gui(&rs, (0, None), &[], None, None);
-        assert!(!r.postfx_owed, "draw_world_gui ran the post it was owed");
-        r.render_with_gui_after(&rs, [320, 180], true, &frame);
-        r.render(&rs, [320, 180], &frame);
-        assert!(!r.postfx_owed && !r.postfx_after_gui, "a plain render settles and clears the flags");
-        r.render_with_gui_after(&rs, [320, 180], true, &frame);
-        r.draw_highlights(&rs, &[]);
-        assert!(!r.postfx_owed, "draw_highlights settled the post");
         // The passes made on first use by a scene that has them.
         // (a device that cannot sample multisampled textures never builds 4x)
         let sample_counts: &[u32] = if caps.sampled_msaa() { &[1, SAMPLES] } else { &[1] };
@@ -582,9 +627,12 @@ pub mod gpu_check {
             drop(crate::world_gui::WorldGuiPass::new(&device, &queue, DISPLAY_FORMAT, samples));
             drop(crate::highlight::HighlightPass::new(&device, DISPLAY_FORMAT, DEPTH_FORMAT, samples, std::mem::size_of::<Vertex>() as u64));
         }
+        // (the render thread's commands, then the GPU; a validation error
+        // there is raised again here)
+        crate::render_thread::wait();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         drop(r);
-        let err = crate::gpu_caps::block_on(scope.pop());
+        let err = crate::gpu_caps::pop_error_scope(scope);
         assert!(err.is_none(), "{} ({:?}): {err:?}", info.name, info.backend);
         eprintln!(
             "renderer built and drew on {} ({:?}), {} sampled textures per stage, reduced bindings {}",
@@ -684,8 +732,30 @@ mod gpu_tests {
             ([-4.,-68.,-4.],[68.,4.,68.],true,2048,1749),
         ] {
             let range = GrassRange {start:0,ordinals:(0..allocated).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-            assert_eq!(range.count(Vec3::new(16.,20.,-20.))/6,expected);
+            assert_eq!(range.count(Vec3::new(16.,20.,-20.))/3,expected);
         }
+        // Near grass batch must cull to 0 once distance >= GRASS_NEAR_RADIUS (64 studs).
+        let near_far = GrassRange {
+            start: 0,
+            ordinals: (0..2048).collect(),
+            allocated: 2048,
+            near: true,
+            lo: Vec3::new(-4.0, -4.0, -4.0),
+            hi: Vec3::new(68.0, 68.0, 68.0),
+        };
+        assert_eq!(near_far.count(Vec3::new(16.0, 20.0, -68.0)), 0);
+        assert_eq!(near_far.count(Vec3::new(16.0, 20.0, -150.0)), 0);
+        // Regular grass batch culls at GRASS_RADIUS * radius_scale.
+        let reg = GrassRange {
+            start: 0,
+            ordinals: (0..1664).collect(),
+            allocated: 1664,
+            near: false,
+            lo: Vec3::new(0.0, 0.0, 0.0),
+            hi: Vec3::new(64.0, 64.0, 64.0),
+        };
+        assert_eq!(reg.count_scaled(Vec3::new(32.0, 32.0, 64.0 + 150.0), 0.5), 0);
+        assert!(reg.count_scaled(Vec3::new(32.0, 32.0, 64.0 + 150.0), 1.0) > 0);
     }
 
     #[test]
@@ -704,8 +774,8 @@ mod gpu_tests {
                 let range = GrassRange { start: 0, ordinals: (0..allocated).collect(), allocated, near,
                     lo: Vec3::new(x-4.0, -4.0, z-4.0),
                     hi: Vec3::new(x+68.0, 68.0, z+68.0) };
-                // Rust uploads both sides; native submits one three-vertex triangle.
-                assert_eq!(range.count(Vec3::new(2.0,28.0,camera_z)), vertices*2);
+                // Single 3-vertex triangle per blade, matching native Studio 1:1.
+                assert_eq!(range.count(Vec3::new(2.0,28.0,camera_z)), vertices);
             }
         }
     }
@@ -731,7 +801,7 @@ mod gpu_tests {
                 renderer.set_terrain_grass_geometry(&device,key,geometry);
                 if let Some(chunk) = renderer.terrain_grass.get(&key) {
                     for (range, blades) in chunk.grass_ranges.iter().zip(positions) {
-                        let count = range.count(Vec3::new(16.,20.,-20.)) as usize / 6;
+                        let count = range.count(Vec3::new(16.,20.,-20.)) as usize / 3;
                         rows.push(serde_json::json!({"length":length,"key":key,"near":range.near,"lo":range.lo.to_array(),"hi":range.hi.to_array(),"allocated":range.allocated,"ordinals":range.ordinals,"selected_ordinals":range.ordinals[..count],"selected_triangles":blades[..count],"resident_triangles":blades}));
                     }
                 }
@@ -780,6 +850,34 @@ mod gpu_tests {
         limits.max_storage_textures_per_shader_stage = 8;
         limits.max_storage_buffer_binding_size = 128 << 20;
         limits.max_uniform_buffer_binding_size = 64 << 10;
+        build_and_draw(&instance, &adapter, Some(limits));
+    }
+
+    /// OpenGL 4.0 / Intel HD 4000 profile (GitHub #56): zero storage buffers
+    /// per shader stage and a 16 KiB uniform buffer binding limit. Both the
+    /// main renderer and `WorldGuiPass` must bind fixed-size uniform arrays
+    /// and draw without validation errors.
+    #[test]
+    fn renderer_builds_without_storage_buffers() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU adapter here: skipped");
+            return;
+        };
+        let mut limits = wgpu::Limits::downlevel_defaults().or_better_values_from(&wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 16,
+            max_samplers_per_shader_stage: 16,
+            ..wgpu::Limits::downlevel_defaults()
+        });
+        limits.max_sampled_textures_per_shader_stage = 16;
+        limits.max_samplers_per_shader_stage = 16;
+        limits.max_texture_dimension_2d = 8192;
+        limits.max_texture_dimension_3d = 2048;
+        limits.max_storage_buffers_per_shader_stage = 0;
+        limits.max_storage_textures_per_shader_stage = 0;
+        limits.max_storage_buffer_binding_size = 0;
+        limits.max_uniform_buffer_binding_size = 16 << 10;
+        limits.max_compute_workgroups_per_dimension = 0;
         build_and_draw(&instance, &adapter, Some(limits));
     }
 
@@ -1425,13 +1523,26 @@ struct GrassRange {
     hi: Vec3,
 }
 impl GrassRange {
+    #[cfg(test)]
     fn count(&self, camera: Vec3) -> u32 {
+        self.count_scaled(camera, 1.0)
+    }
+
+    fn count_scaled(&self, camera: Vec3, radius_scale: f32) -> u32 {
         let distance = camera.distance(camera.clamp(self.lo, self.hi));
+        let cull = if self.near {
+            rustudio_core::mech::GRASS_NEAR_RADIUS
+        } else {
+            rustudio_core::mech::GRASS_RADIUS * radius_scale
+        };
+        if distance >= cull {
+            return 0;
+        }
         let cap = rustudio_core::mech::GRASS_RADIUS;
         let factor = (2.0 / (1.0 + distance.min(cap) / cap) - 1.0).clamp(0.0, 1.0);
-        let group = if self.near {3} else {1};
+        let group = if self.near { 3 } else { 1 };
         let limit = ((self.allocated / group) as f32 * factor).trunc() as usize * group;
-        (self.ordinals.partition_point(|&o| o < limit) * 6) as u32
+        (self.ordinals.partition_point(|&o| o < limit) * 3) as u32
     }
 }
 struct TerrainChunk {
@@ -1445,12 +1556,22 @@ struct TerrainChunk {
 
 /// Layers with their own Studio material constants in `MaterialArrays::params`.
 const MAT_PARAM_LAYERS: usize = 256;
+/// Compact material parameter capacity for GPUs with a 16 KiB uniform binding
+/// limit (`128 * 5 + 256 = 896` vec4 = 14,336 B < 16 KiB, omitting the 16 KiB
+/// Wang table in favor of a deterministic hash).
+const MAT_PARAM_LAYERS_COMPACT: usize = 128;
+const FULL_MAT_PARAMS_BYTES: u64 = ((MAT_PARAM_LAYERS * 5 + 256 + 1024) * 16) as u64;
+
+fn full_mat_params(caps: &crate::gpu_caps::GpuCaps) -> bool {
+    caps.limits.max_uniform_buffer_binding_size >= FULL_MAT_PARAMS_BYTES
+}
 
 /// Two RGBA8 texture arrays of material maps (layer = pack), mipmapped, and
 /// the part shader's per-layer material constants (shader `mat_params`):
 /// 5 vec4 per layer: detail/tiling, noise/type, far tiling/emissive R,
 /// cutoffs/emissive G, cutoff scales/emissive B; then Studio's 32²
-/// noise and 128² Wang index, packed as exact integers in f32 lanes.
+/// noise and (when uniform budget >= 40 KiB) 128² Wang index, packed as
+/// exact integers in f32 lanes.
 struct MaterialArrays {
     albedo: wgpu::Texture,
     surface: wgpu::Texture,
@@ -1462,15 +1583,18 @@ struct MaterialArrays {
     capacity: u32,
     layers: std::collections::HashMap<u64, u32>,
     cpu: Vec<std::sync::Arc<crate::matpack::Maps>>,
+    param_layers: usize,
     params: Vec<[f32; 4]>,
     params_buf: wgpu::Buffer,
 }
 
 impl MaterialArrays {
     /// The default constants: no detail map, textureTiling 1, tiled; noise.
-    fn default_params() -> Vec<[f32; 4]> {
-        let mut p = Vec::with_capacity(MAT_PARAM_LAYERS * 5 + 256 + 1024);
-        for _ in 0..MAT_PARAM_LAYERS {
+    fn default_params(full: bool) -> (usize, Vec<[f32; 4]>) {
+        let param_layers = if full { MAT_PARAM_LAYERS } else { MAT_PARAM_LAYERS_COMPACT };
+        let wang = if full { 1024 } else { 0 };
+        let mut p = Vec::with_capacity(param_layers * 5 + 256 + wang);
+        for _ in 0..param_layers {
             p.push([-1.0, 0.0, 0.0, 1.0]);
             p.push([0.0, 0.0, 4.0, 1.0]);
             p.push([1.0, 1.0, 1.0, 0.0]);
@@ -1478,15 +1602,18 @@ impl MaterialArrays {
             p.push([1.0, 1.0, 1.0, 0.0]);
         }
         p.extend(crate::matpack::detile_noise().chunks(4).map(|c| [c[0], c[1], c[2], c[3]]));
-        p.extend(crate::matpack::wang_index());
-        p
+        if full {
+            p.extend(crate::matpack::wang_index());
+        }
+        (param_layers, p)
     }
 
-    fn new(device: &wgpu::Device, size: u32, capacity: u32) -> Self {
-        Self::with_params(device, size, capacity, Self::default_params())
+    fn new(device: &wgpu::Device, size: u32, capacity: u32, full: bool) -> Self {
+        let (param_layers, params) = Self::default_params(full);
+        Self::with_params(device, size, capacity, param_layers, params)
     }
 
-    fn with_params(device: &wgpu::Device, size: u32, capacity: u32, params: Vec<[f32; 4]>) -> Self {
+    fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
         // (OpenGL: a one-layer array would be made a plain 2D texture)
         let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
         let make = |label, format| {
@@ -1531,6 +1658,7 @@ impl MaterialArrays {
             capacity,
             layers: Default::default(),
             cpu: Vec::new(),
+            param_layers,
             params,
             params_buf,
         }
@@ -1610,10 +1738,18 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
-// Small slabs avoid reserving a fresh 48 MiB pair for the last few meshes
-// of a phone place. Oversized meshes still use their own exact-size buffers.
-const SLAB_VERTEX_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 8 << 20 } else { 32 << 20 };
-const SLAB_INDEX_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 4 << 20 } else { 16 << 20 };
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+const SLAB_VERTEX_BYTES: u64 = 32 << 20;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+const SLAB_INDEX_BYTES: u64 = 16 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SLAB_VERTEX_BYTES: u64 = 8 << 20;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SLAB_INDEX_BYTES: u64 = 4 << 20;
+#[cfg(target_arch = "wasm32")]
+const SLAB_VERTEX_BYTES: u64 = 4 << 20;
+#[cfg(target_arch = "wasm32")]
+const SLAB_INDEX_BYTES: u64 = 2 << 20;
 
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {
@@ -1894,7 +2030,10 @@ impl Mesh {
         match &self.ibuf {
             Some(ib) => {
                 pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(self.first_index..self.first_index + self.count, self.base_vertex as i32, instances);
+                // WebGL2 lacks glDrawElementsInstancedBaseVertex; on wasm32 pooled
+                // index buffers have `base_vertex` pre-added to each u32 index.
+                let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 };
+                pass.draw_indexed(self.first_index..self.first_index + self.count, base_vertex, instances);
             }
             None => pass.draw(self.base_vertex..self.base_vertex + self.count, instances),
         }
@@ -1930,7 +2069,8 @@ impl Mesh {
                     b[1] = self.bind_key;
                 }
                 bound.set(b);
-                pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, self.base_vertex as i32, instances);
+                let base_vertex = if cfg!(target_arch = "wasm32") { 0 } else { self.base_vertex as i32 };
+                pass.draw_indexed(self.first_index + corners.start..self.first_index + corners.end, base_vertex, instances);
             }
             None => {
                 bound.set(b);
@@ -2021,14 +2161,20 @@ impl Mesh {
             let ilen = index.map_or(0, |i| i.len() as u64 * 4);
             if let Some(range) = pool.place(device, vlen, ilen) {
                 let slab = range.slab.clone();
+                let base_vertex = (range.v.0 / vsize) as u32;
                 pool.pending.push((slab.clone(), 0, range.v.0, bytemuck::cast_slice(vdata).to_vec()));
                 if let (Some(i), Some((at, _))) = (index, range.i) {
-                    pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
+                    if cfg!(target_arch = "wasm32") && base_vertex != 0 {
+                        let shifted: Vec<u32> = i.iter().map(|&idx| idx + base_vertex).collect();
+                        pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(&shifted).to_vec()));
+                    } else {
+                        pool.pending.push((slab.clone(), 1, at, bytemuck::cast_slice(i).to_vec()));
+                    }
                 }
                 let count = index.map_or(vdata.len(), |i| i.len()) as u32;
                 return Some(Mesh {
                     vbuf: slab.vbuf.clone(),
-                    base_vertex: (range.v.0 / vsize) as u32,
+                    base_vertex,
                     first_index: range.i.map_or(0, |i| (i.0 / 4) as u32),
                     bind_key: slab.id,
                     count,
@@ -2242,6 +2388,8 @@ struct ViewportPipelines {
     ssao_apply: wgpu::RenderPipeline,
     terrain: wgpu::RenderPipeline,
     terrain_low: Option<wgpu::RenderPipeline>,
+    grass: wgpu::RenderPipeline,
+    grass_low: Option<wgpu::RenderPipeline>,
     overlay: wgpu::RenderPipeline,
     see_pipes: SeePipes,
     see: SeeThrough,
@@ -2269,8 +2417,10 @@ impl ViewportPipelines {
         terrain_bgl: &wgpu::BindGroupLayout,
         samples: u32,
         reduced: bool,
+        storage_lights: bool,
+        full_mat: bool,
     ) -> Self {
-        let source = shader_source(reduced).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
+        let source = shader_source(reduced, storage_lights, full_mat).replace("const VIEWPORT_SAMPLES: i32 = 4;", &format!("const VIEWPORT_SAMPLES: i32 = {samples};"));
         let spec_base = std::sync::Arc::new(crate::gpu_caps::shader_for(device, &if samples == 1 { single_sample_shader(source) } else { source }));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("viewport color and depth"),
@@ -2553,13 +2703,16 @@ impl ViewportPipelines {
             bind_group_layouts: &[Some(&bgl), Some(&terrain_bgl)],
             immediate_size: 0,
         });
-        let terrain_pipeline = |constants| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain"),
+        let terrain_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "terrain" } else { "terrain-low" }),
             layout: Some(&terrain_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain"),
-                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                // vs_terrain does not reference override TERRAIN_LOW; passing
+                // an unreferenced override constant to a vertex stage fails
+                // strict WebGPU pipeline validation (WebKit / iOS Safari).
+                compilation_options: Default::default(),
                 buffers: &[Some(terrain_vertex_layout.clone())],
             },
             primitive: wgpu::PrimitiveState {
@@ -2590,6 +2743,43 @@ impl ViewportPipelines {
         });
         let terrain = terrain_pipeline(&[]);
         let terrain_low = (samples == 1).then(|| terrain_pipeline(&[("TERRAIN_LOW", 1.0)]));
+        let grass_pipeline = |constants: &[(&str, f64)]| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(if constants.is_empty() { "grass" } else { "grass-low" }),
+            layout: Some(&terrain_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_grass"),
+                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                buffers: &[Some(terrain_vertex_layout.clone())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: ms,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_grass"),
+                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let grass = grass_pipeline(&[]);
+        let grass_low = (samples == 1).then(|| grass_pipeline(&[("TERRAIN_LOW", 1.0)]));
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssao"),
             entries: &[
@@ -2711,6 +2901,8 @@ impl ViewportPipelines {
             ssao_apply,
             terrain,
             terrain_low,
+            grass,
+            grass_low,
             overlay,
             see_pipes,
             see,
@@ -2807,35 +2999,39 @@ impl ViewportPipelines {
     /// The plain pipelines specialised to `mask`, once made; asks a worker
     /// to make them the first time (opaque_plain draws until then).
     fn plain_for(&self, device: &wgpu::Device, mask: u32) -> Option<[wgpu::RenderPipeline; 2]> {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (device, mask);
             return None;
         }
-        let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
-        match map.get(&mask) {
-            Some(p) => p.clone(),
-            None => {
-                map.insert(mask, None);
-                let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
-                std::thread::Builder::new()
-                    .name("rustudio-pipeline".into())
-                    .spawn(move || {
-                        let _building = crate::pipeline_cache::building();
-                        let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
-                        let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
-                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
-                    })
-                    .ok();
-                None
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_SPEC_PIPELINE").is_some()) {
+                return None;
+            }
+            let mut map = self.plain_spec.lock().unwrap_or_else(|e| e.into_inner());
+            match map.get(&mask) {
+                Some(p) => p.clone(),
+                None => {
+                    map.insert(mask, None);
+                    let (device, src, cache) = (device.clone(), self.plain_src.clone(), self.plain_spec.clone());
+                    std::thread::Builder::new()
+                        .name("rustudio-pipeline".into())
+                        .spawn(move || {
+                            // (GPU objects drop before the hold: render_thread::quiesce)
+                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                            let (device, src, cache) = (device, src, cache);
+                            let src = (std::sync::Arc::new(spec_source(&src.0, false, false, Some(mask))), src.1, src.2);
+                            let pipes = [Some(wgpu::Face::Back), None].map(|cull| opaque_part_pipeline(&device, &src, cull));
+                            cache.lock().unwrap_or_else(|e| e.into_inner()).insert(mask, Some(pipes));
+                        })
+                        .ok();
+                    None
+                }
             }
         }
     }
-}
-
-/// One line on what the startup shader warm-up did (warmup.rs), once its
-/// worker finished; for View > GPU Driver.
-pub fn shader_warmup_summary() -> Option<String> {
-    warmup::summary()
 }
 
 /// The sample count the startup viewport pipelines (and the env probe and
@@ -2886,14 +3082,11 @@ pub struct Renderer {
     /// Sample count used by the env probe faces and ViewportFrame targets
     /// (`startup_samples(&caps)`: 4 with sampled MSAA, 1 on OpenGL).
     probe_samples: u32,
-    /// The startup worker making the passes a session would otherwise
-    /// compile at their first use (warmup.rs): the viewport sets for the
-    /// sample counts it will draw with — the first frame takes them instead
-    /// of compiling them itself (seconds on Mesa ANV, or a phone, the first
-    /// time a build's shaders are seen) — and, on Android or with
-    /// `RUSTUDIO_SHADER_WARMUP=1`, the lazily made passes too. None once
-    /// it delivered everything.
-    warm: Option<warmup::Warmup>,
+    /// The one-sample pipelines being made on a worker since startup, for
+    /// a session that will draw with them (Automatic on a weak GPU, Low):
+    /// the first frame takes them instead of compiling them itself (seconds
+    /// on Mesa ANV the first time a build's shaders are seen).
+    lower_pending: Option<std::sync::mpsc::Receiver<ViewportPipelines>>,
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -2920,20 +3113,10 @@ pub struct Renderer {
     gui_n_lights: u32,
     postfx: crate::postfx::PostFx,
     last_postfx: crate::postfx::PostFxParams,
-    /// Set before `render` by a caller that calls `draw_world_gui` right
-    /// after it: the post-processing (postfx.rs: DoF, bloom, sun rays,
-    /// the tone map and upscale to the display) then runs once, after the
-    /// world GUIs and effects have entered the HDR scene, instead of in
-    /// `render` and again in `draw_world_gui` (`finish_again`) — the
-    /// whole post chain twice a frame whenever a game draws a
-    /// BillboardGui or a particle, 2–4 ms of a phone's GPU. `render`
-    /// clears it (`render_with_gui_after` sets it).
-    postfx_after_gui: bool,
-    /// `render` left the post-processing to the caller's next draw over
-    /// the frame (`draw_world_gui`, else `draw_adorn` / `draw_highlights`,
-    /// else the next `render`): the HDR scene is complete, the display
-    /// texture isn't yet.
-    postfx_owed: bool,
+    /// `render` recorded a frame whose post chain `finish_frame` hasn't yet,
+    /// and the encoder the world GUIs and effects recorded into for it.
+    post_due: bool,
+    post_encoder: Option<wgpu::CommandEncoder>,
     shadow: wgpu::RenderPipeline,
     shadow_cutout: wgpu::RenderPipeline,
     /// Each sun cascade's static casters, kept between redraws (SunCache).
@@ -2966,6 +3149,10 @@ pub struct Renderer {
     terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
     terrain_grass: HashMap<[i32; 3], TerrainChunk>,
+    /// Bumped when decoration grass chunks stream in/out (without invalidating
+    /// static_gen / caster_gen / SunCache / lshadow / EnvProbe).
+    grass_shadow_gen: u64,
+    last_grass_shadow_gen: u64,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     /// The globals alone, for the shadow pass (its map can't be bound there).
@@ -2986,9 +3173,16 @@ pub struct Renderer {
     /// Raw 128px base mip of the current skybox (for baking Atmosphere into
     /// mips base..levels before GGX prefiltering, matching Studio's
     /// PrefilteredEnvTexture).
-    sky_base_raw: Option<Vec<u8>>,
+    sky_base_raw: Option<std::sync::Arc<Vec<u8>>>,
     sky_gen: u64,
     sky_env_key: Option<SkyEnvKey>,
+    /// In-flight background GGX prefilter of `sky_base_raw`:
+    /// `(desired_key, receiver of (sky_gen, base_mip, key, mips))`.
+    /// Keeps the main thread from stalling ~40 ms whenever sky/atmosphere changes.
+    sky_env_job: Option<(
+        Option<SkyEnvKey>,
+        std::sync::mpsc::Receiver<(u64, u32, Option<SkyEnvKey>, Vec<(u32, Vec<u8>)>)>,
+    )>,
     /// Studio's indoor environment (textures/sky/indoor512); white 1×1 until
     /// loaded. The scene probe's slots start as it (env_probe_gpu).
     indoor_view: wgpu::TextureView,
@@ -3004,6 +3198,9 @@ pub struct Renderer {
     lightgrid_view: wgpu::TextureView,
     localgrid_tex: wgpu::Texture,
     localgrid_view: wgpu::TextureView,
+    /// Light grid copies taken since the last frame (lightgrid_gpu.rs),
+    /// recorded at the start of the next frame's encoder in arrival order.
+    grid_uploads: Vec<crate::lightgrid_gpu::GridUpload>,
     /// How much of each voxel parts fill, for local lights (lightocc.rs).
     lightocc_tex: wgpu::Texture,
     lightocc_view: wgpu::TextureView,
@@ -3066,31 +3263,36 @@ pub struct Renderer {
     line_cap: usize,
     target: Option<Target>,
     pub texture_id: Option<egui::TextureId>,
+    cull_scratch: CullScratch,
+}
+
+/// Reusable per-frame scratch buffers for `Renderer::render` so culling and
+/// sorting don't reallocate 8 Vecs every frame.
+#[derive(Default)]
+struct CullScratch {
+    dyn_opaque: Vec<((usize, usize), InstanceRaw, f32)>,
+    dyn_cutout: Vec<((usize, usize), InstanceRaw, f32)>,
+    dyn_decal: Vec<((usize, usize), InstanceRaw)>,
+    blended: Vec<(f32, (usize, usize), InstanceRaw)>,
+    surface_decals: Vec<(f32, (usize, usize), InstanceRaw)>,
+    water: Vec<((usize, usize), InstanceRaw)>,
+    overlay: Vec<((usize, usize), InstanceRaw)>,
+    raw: Vec<InstanceRaw>,
 }
 
 impl Renderer {
-    /// What the renderer holds, for the memory log (src/android/memory.rs):
-    /// meshes and their slabs, textures, items, the instance buffers and the
-    /// static rebuild count — what grows when memory does.
+    /// What the renderer retains, for the native memory warning log.
     pub fn memory_summary(&self) -> String {
         let slabs = self.pool.slabs.len();
         let slab_mb = slabs as u64 * (SLAB_VERTEX_BYTES + SLAB_INDEX_BYTES) >> 20;
         let mesh_bytes: u64 = self.meshes.iter().map(|m| m.count as u64 * 4).sum();
         format!(
             "render: {} meshes ({} slabs, {slab_mb} MB; {} MB of corners), {} textures ({} / {} MiB part VRAM), {} items ({} per frame), static {} instances (cap {}), per-frame cap {}, {} rebuilds, {} draw calls",
-            self.meshes.len(),
-            slabs,
-            mesh_bytes >> 20,
+            self.meshes.len(), slabs, mesh_bytes >> 20,
             self.texture_slot_bytes.iter().filter(|bytes| **bytes > 0).count(),
-            self.texture_vram_bytes >> 20,
-            self.texture_vram_budget >> 20,
-            self.items.len(),
-            self.per_frame.len(),
-            self.stats.static_instances,
-            self.static_cap,
-            self.instance_cap,
-            self.stats.rebuilds,
-            self.stats.draw_calls,
+            self.texture_vram_bytes >> 20, self.texture_vram_budget >> 20,
+            self.items.len(), self.per_frame.len(), self.stats.static_instances,
+            self.static_cap, self.instance_cap, self.stats.rebuilds, self.stats.draw_calls,
         )
     }
 
@@ -3103,11 +3305,15 @@ impl Renderer {
     /// (REDUCED_BINDINGS) and skips the passes that only fed those bindings.
     pub fn with_caps(device: &wgpu::Device, queue: &wgpu::Queue, caps: &crate::gpu_caps::GpuCaps) -> Self {
         let reduced = caps.reduced_bindings();
+        let storage_lights = caps.storage_buffers();
+        let full_mat = full_mat_params(caps);
         let texture_vram_budget = caps.texture_vram_budget();
         let caps = caps.clone();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustudio viewport"),
-            source: wgpu::ShaderSource::Wgsl(crate::gpu_caps::shader_for(device, &shader_source(reduced)).into()),
+            source: wgpu::ShaderSource::Wgsl(
+                crate::gpu_caps::shader_for(device, &shader_source(reduced, storage_lights, full_mat)).into(),
+            ),
         });
         let uniform_entry = wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -3125,6 +3331,7 @@ impl Renderer {
             ty,
             count: None,
         };
+        let storage_lights = caps.limits.max_storage_buffers_per_shader_stage >= 1;
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &reduce_bindings(reduced, vec![
@@ -3132,7 +3339,11 @@ impl Renderer {
                 frag(
                     1,
                     wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        ty: if storage_lights {
+                            wgpu::BufferBindingType::Storage { read_only: true }
+                        } else {
+                            wgpu::BufferBindingType::Uniform
+                        },
                         has_dynamic_offset: false,
                         min_binding_size: None,
                     },
@@ -3285,17 +3496,31 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let lights_max = if storage_lights {
+            rustudio_core::mech::MAX_LIGHTS.max(1)
+        } else {
+            UNIFORM_MAX_LIGHTS
+        };
         let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lights"),
-            size: (rustudio_core::mech::MAX_LIGHTS.max(1) * std::mem::size_of::<LightRaw>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            size: (lights_max * std::mem::size_of::<LightRaw>()) as u64,
+            usage: if storage_lights {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST
+            },
             mapped_at_creation: false,
         });
+        let mut shadow_side = SHADOW_SIZE.min(caps.limits.max_texture_dimension_2d.max(1));
+        #[cfg(target_arch = "wasm32")]
+        {
+            shadow_side = shadow_side.min(if rustudio_core::rustudio_settings::mobile_ui() { 512 } else { 1024 });
+        }
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sun shadow map"),
             size: wgpu::Extent3d {
-                width: SHADOW_SIZE,
-                height: SHADOW_SIZE,
+                width: shadow_side,
+                height: shadow_side,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -3375,7 +3600,7 @@ impl Renderer {
             ..Default::default()
         });
         let studs_view = Self::studs_texture(device, queue, 1, 1, &[128, 128, 128, 255]);
-        let materials = MaterialArrays::new(device, 1, 1);
+        let materials = MaterialArrays::new(device, 1, 1, full_mat);
         let studs_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("studs"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -3398,7 +3623,11 @@ impl Renderer {
             anisotropy_clamp: 2,
             ..Default::default()
         });
-        let lshadow = LightShadows::new(device);
+        let lshadow = LightShadows::new(
+            device,
+            reduced || (cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui()),
+            storage_lights,
+        );
         let sun = crate::sun_shadow::SunShadows::new(device, &shadow_view);
         // Studio's scene environment probe (env_probe.rs): binding 13 is its
         // current slot, 21 the slot it blends to.
@@ -3561,7 +3790,7 @@ impl Renderer {
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -3601,7 +3830,7 @@ impl Renderer {
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
@@ -3803,7 +4032,7 @@ impl Renderer {
         let mut r = Renderer {
             pipelines: [None, None, None],
             probe_samples,
-            warm: None,
+            lower_pending: None,
             terrain_layout: terrain_bgl,
             skin: crate::skin_gpu::SkinGpu::new(device, caps.compute()),
             gui_fog: ([0.0, 1e9, 0.0, 0.0], [0.0; 3]),
@@ -3814,14 +4043,14 @@ impl Renderer {
             gui_n_lights: 0,
             postfx: crate::postfx::PostFx::new(device, queue, HDR_FORMAT, DISPLAY_FORMAT),
             last_postfx: crate::postfx::PostFxParams::default(),
-            postfx_after_gui: false,
-            postfx_owed: false,
             world_gui: [None, None, None],
             highlight: [None, None, None],
             adorn: [None, None, None],
             last_view_proj: Mat4::IDENTITY,
             glass_layout,
             material_epoch: Instant::now(),
+            post_due: false,
+            post_encoder: None,
             shadow,
             shadow_cutout,
             sun_cache,
@@ -3831,6 +4060,8 @@ impl Renderer {
             terrain_bg,
             terrain_chunks: HashMap::new(),
             terrain_grass: HashMap::new(),
+            grass_shadow_gen: 0,
+            last_grass_shadow_gen: 0,
             globals_buf,
             globals_bg,
             shadow_globals_bg,
@@ -3854,6 +4085,7 @@ impl Renderer {
             sky_base_raw: None,
             sky_gen: 0,
             sky_env_key: None,
+            sky_env_job: None,
             indoor_view,
             probe,
             probe_globals_bg,
@@ -3863,6 +4095,7 @@ impl Renderer {
             lightgrid_view,
             localgrid_tex,
             localgrid_view,
+            grid_uploads: Vec::new(),
             lightocc_tex,
             lightocc_view,
             studs_view,
@@ -3914,105 +4147,49 @@ impl Renderer {
             line_cap,
             target: None,
             texture_id: None,
+            cull_scratch: CullScratch::default(),
         };
         r.add_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         let one_sample_likely = rustudio_core::rustudio_settings::weak_gpu()
             || rustudio_core::rustudio_settings::performance_value("quality") == "automatic"
             || rustudio_core::rustudio_settings::performance_value("detail") == "low";
-        // The shader warm-up (warmup.rs): the one-sample viewport set when
-        // a session is likely to draw with it, and — on Android, or asked
-        // for — every pass a frame would otherwise compile at its first use.
-        // On a backend that already starts at one sample (OpenGL) the
-        // prebuilt set is the viewport's own: compiling it on a second
-        // thread holds the shared GL context, and wgpu-hal's context lock
-        // gives up after 1 s ("Could not lock adapter context").
-        let warm_env = std::env::var("RUSTUDIO_SHADER_WARMUP").ok();
-        let warm_off = warm_env.as_deref() == Some("0") || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some();
-        let warm_full = !warm_off && (cfg!(any(target_os = "android", target_os = "ios")) || warm_env.is_some());
-        if startup_samples(&r.caps) != 1 && !warm_off && (warm_full || one_sample_likely) {
-            // The sets in the order the session needs them: one sample when
-            // likely (a weak GPU's Automatic levels, Low detail), then the
-            // probe / ViewportFrame count (4x: the env probe's faces are
-            // drawn in the first frames of every place).
-            let mut viewport = Vec::new();
-            if one_sample_likely {
-                viewport.push(1);
-            }
-            if warm_full && !viewport.contains(&probe_samples) {
-                viewport.push(probe_samples);
-            }
-            let (clouds_globals, _) = r.sky_globals.as_ref().cloned().unwrap_or_else(|| (r.globals_layout.clone(), r.globals_bg.clone()));
-            r.warm = warmup::Warmup::start(warmup::Job {
-                device: device.clone(),
-                queue: queue.clone(),
-                globals: r.globals_layout.clone(),
-                tex: r.tex_layout.clone(),
-                glass: r.glass_layout.clone(),
-                terrain: r.terrain_layout.clone(),
-                reduced: r.reduced,
-                clouds_globals,
-                clouds_source: shader_source(r.reduced),
-                postfx_depth: [r.postfx.depth_pipes_job(1), r.postfx.depth_pipes_job(SAMPLES)],
-                vertex_stride: std::mem::size_of::<Vertex>() as u64,
-                passes: if warm_full { viewport.clone() } else { Vec::new() },
-                viewport,
+        // On a backend that already starts at one sample (OpenGL) the prebuilt
+        // set is the viewport's own: compiling it on a second thread holds the
+        // shared GL context, and wgpu-hal's context lock gives up after 1 s
+        // ("Could not lock adapter context").
+        if !cfg!(target_arch = "wasm32")
+            && startup_samples(&r.caps) != 1
+            && one_sample_likely
+            && std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_none()
+        {
+            let (device, queue) = (device.clone(), queue.clone());
+            let (g, t, gl, tr, reduced, storage_lights, full_mat) = (
+                r.globals_layout.clone(),
+                r.tex_layout.clone(),
+                r.glass_layout.clone(),
+                r.terrain_layout.clone(),
+                r.reduced,
+                r.caps.storage_buffers(),
+                full_mat_params(&r.caps),
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new().name("rustudio-pipelines".into()).spawn(move || {
+                let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
+                let _ = tx.send(ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, 1, reduced, storage_lights, full_mat));
             });
+            if spawned.is_ok() {
+                r.lower_pending = Some(rx);
+            }
         }
         r
-    }
-
-    /// Takes what the warm-up worker delivered since the last frame
-    /// (warmup.rs); cheap once it finished.
-    fn poll_warmup(&mut self) {
-        let Some(w) = self.warm.as_mut() else { return };
-        for item in w.poll() {
-            self.install_warmed(item);
-        }
-        if self.warm.as_ref().is_some_and(|w| w.finished()) {
-            self.warm = None;
-        }
-    }
-
-    /// A pass the worker made goes into its slot, unless a frame made one
-    /// meanwhile (then it is dropped: the two are the same pipelines).
-    fn install_warmed(&mut self, item: warmup::Warmed) {
-        use warmup::Warmed;
-        match item {
-            Warmed::Viewport(s, p) => {
-                self.pipelines[sample_slot(s)].get_or_insert(p);
-            }
-            Warmed::WorldGui(s, p) => {
-                self.world_gui[sample_slot(s)].get_or_insert(p);
-            }
-            Warmed::Highlight(s, p) => {
-                self.highlight[sample_slot(s)].get_or_insert(p);
-            }
-            Warmed::Adorn(s, p) => {
-                self.adorn[sample_slot(s)].get_or_insert(p);
-            }
-            Warmed::Clouds(s, p) => {
-                self.clouds[sample_slot(s)].get_or_insert(p);
-            }
-            Warmed::PostfxDepth(s, p) => {
-                self.postfx.install_depth_pipes(s, p);
-            }
-            Warmed::VfBlit(b) => {
-                self.vf.blit.get_or_insert(b);
-            }
-        }
-    }
-
-    /// A frame is about to build `kind` for `samples` itself: the worker
-    /// skips it (warmup.rs).
-    fn warm_local(&mut self, kind: warmup::Kind, samples: u32) {
-        if let Some(w) = self.warm.as_mut() {
-            w.mark_local(kind, samples);
-        }
     }
 
     /// The last frame as shown (RGBA8, top row first): width, height,
     /// pixels. Waits for the GPU; for tests.
     pub fn read_frame(&self, rs: &egui_wgpu::RenderState) -> Option<(u32, u32, Vec<u8>)> {
+        // (the frame's commands are submitted before the copy)
+        crate::render_thread::wait();
         let target = self.target.as_ref()?;
         let [w, h] = target.size;
         let row = (w * 4).div_ceil(256) * 256;
@@ -4067,14 +4244,78 @@ impl Renderer {
         Some((w, h, out))
     }
 
-    /// Bumps whenever the static scene is rebuilt: the scene environment
-    /// probe's world revision (env_probe.rs).
-    /// The 3D view's render target as last made: size in pixels and
-    /// samples a pixel (None before the first frame).
-    pub fn target_info(&self) -> Option<([u32; 2], u32)> {
-        self.target.as_ref().map(|t| (t.size, t.samples))
+    /// Non-blocking GPU readback of the last rendered frame (RGBA8, top row first).
+    /// Works on `wasm32` WebGPU/WebGL2 where synchronous `device.poll(Wait)` cannot block.
+    pub fn read_frame_async(
+        &self,
+        rs: &egui_wgpu::RenderState,
+    ) -> Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>> {
+        let target = self.target.as_ref()?;
+        let [w, h] = target.size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let row = (w * 4).div_ceil(256) * 256;
+        let buf = std::sync::Arc::new(rs.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("read frame async"),
+            size: (row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        }));
+        let mut enc = rs
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("read frame async"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target.display,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        rs.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let buf_cb = buf.clone();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            let outcome = res
+                .map_err(|e| format!("GPU readback map failed: {e:?}"))
+                .and_then(|()| {
+                    let slice = buf_cb.slice(..);
+                    let data = slice
+                        .get_mapped_range()
+                        .map_err(|e| format!("GPU readback range failed: {e:?}"))?;
+                    let mut out = Vec::with_capacity((w * h * 4) as usize);
+                    for y in 0..h {
+                        let o = (y * row) as usize;
+                        out.extend_from_slice(&data[o..o + (w * 4) as usize]);
+                    }
+                    drop(data);
+                    buf_cb.unmap();
+                    Ok((w, h, out))
+                });
+            let _ = tx.send(outcome);
+        });
+        let _ = rs.device.poll(wgpu::PollType::Poll);
+        Some(rx)
     }
 
+    /// Bumps whenever the static scene is rebuilt: the scene environment
+    /// probe's world revision (env_probe.rs).
     pub fn static_gen(&self) -> u64 {
         self.static_gen
     }
@@ -4111,6 +4352,7 @@ impl Renderer {
     }
 
     fn read_hdr_layer(&self, rs: &egui_wgpu::RenderState, texture: &wgpu::Texture, size: [u32; 2], layer: u32) -> Option<(u32,u32,Vec<u8>)> {
+        crate::render_thread::wait();
         let [w, h] = size;
         let row = (w * 8).div_ceil(256) * 256;
         let buf = rs.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4162,23 +4404,6 @@ impl Renderer {
         drop(data);
         buf.unmap();
         Some((w, h, out))
-    }
-
-    /// Replaces every loaded part texture with slot 0 (white), preserving the
-    /// slot count so existing `PartDraw`s remain valid until the caller bumps
-    /// its asset generation and synchronizes them. Returns estimated bytes
-    /// released. Used only for a system memory warning, not ordinary frames.
-    pub fn release_cached_textures(&mut self) -> usize {
-        let Some(white) = self.textures.first().cloned() else { return 0 };
-        let before = self.texture_vram_bytes;
-        for index in 1..self.textures.len() {
-            self.textures[index] = white.clone();
-            self.texture_slot_bytes[index] = 0;
-        }
-        self.texture_vram_bytes = self.texture_slot_bytes.first().copied().unwrap_or(0);
-        self.pending_upload_bytes = 0;
-        self.texture_budget_warned = false;
-        before.saturating_sub(self.texture_vram_bytes)
     }
 
     /// Uploads an RGBA8 (sRGB) image; returns its index for [`PartDraw::texture`].
@@ -4248,7 +4473,7 @@ impl Renderer {
         let (sw0, sh0) = (sw0.max(1), sh0.max(1));
         let s_full_levels = mip_levels(sw0, sh0);
         let (surface_mips, s_levels) = if sp.len() == (sw0 * sh0 * 4) as usize {
-            (std::borrow::Cow::Owned(data_mip_chain(sw0, sh0, sp)), s_full_levels)
+            (std::borrow::Cow::Owned(rustudio_core::texture::data_mip_chain(sw0, sh0, sp)), s_full_levels)
         } else {
             let full_size: usize = (0..s_full_levels)
                 .map(|l| ((sw0 >> l).max(1) * (sh0 >> l).max(1) * 4) as usize)
@@ -4361,8 +4586,8 @@ impl Renderer {
             ],
         });
 
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("part texture", &err.to_string());
             return fallback_slot;
@@ -4375,7 +4600,7 @@ impl Renderer {
         self.pending_upload_bytes += uploaded;
         if self.pending_upload_bytes >= 32 * 1024 * 1024 {
             queue.submit(std::iter::empty());
-            crate::gpu_health::poll(device, wgpu::PollType::wait_indefinitely());
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             self.pending_upload_bytes = 0;
         }
         // An EditableImage texture re-uploaded: into its old slot (the old
@@ -4513,8 +4738,7 @@ impl Renderer {
     /// part shaders at (roughness, N·V) as PrecomputedBRDFTexture. Without the
     /// file a 1×1 (1, 0): Fresnel F0 alone.
     fn brdf_lut_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
-        let file = rustudio_core::assets::resolve("rbxasset://textures/brdfLUT.dds", None)
-            .and_then(|p| std::fs::read(p).ok());
+        let file = rustudio_core::assets::read_local_bytes("rbxasset://textures/brdfLUT.dds", None);
         let parsed = file.and_then(|b| {
             if b.len() < 148 || &b[0..4] != b"DDS " || &b[84..88] != b"DX10" {
                 return None;
@@ -4790,33 +5014,55 @@ impl Renderer {
     }
 
     /// Replaces one chunk's decoration grass (none = drop it).
+    /// Does not bump `static_gen` or `caster_gen`, so streaming grass chunks
+    /// during camera zoom/pan never invalidates SunCache, local-light shadow
+    /// atlases, or EnvProbe.
     pub fn set_terrain_grass(
         &mut self,
         device: &wgpu::Device,
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
-        let had = self.terrain_chunks.remove(&key);
-        self.set_terrain_chunk(device, key, verts);
-        match self.terrain_chunks.remove(&key) {
-            Some(mut c) => {
-                // |noise| <= 1; native default direction=.5, amplitude=1.0275.
-                let wind = verts.iter().map(|v| 0.2 * v.wind_local[2]).fold(0.0_f32, f32::max);
-                let pad = Vec3::new(wind, 0.0, wind);
-                c.lo -= pad;
-                c.hi += pad;
-                self.terrain_grass.insert(key, c);
-            }
-            None => {
-                self.terrain_grass.remove(&key);
-            }
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if verts.is_empty() {
+            self.terrain_grass.remove(&key);
+            return;
         }
-        if let Some(h) = had {
-            self.terrain_chunks.insert(key, h);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut wind = 0.0_f32;
+        for v in verts {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            wind = wind.max(0.2 * v.wind_local[2]);
         }
+        // |noise| <= 1; native default direction=.5, amplitude=1.0275.
+        let pad = Vec3::new(wind, 0.0, wind);
+        lo -= pad;
+        hi += pad;
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain grass"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        self.terrain_grass.insert(
+            key,
+            TerrainChunk {
+                grass_ranges: Vec::new(),
+                diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() {
+                    verts.iter().map(|v| v.pos).collect()
+                } else {
+                    Vec::new()
+                },
+                vbuf,
+                count: verts.len() as u32,
+                lo,
+                hi,
+            },
+        );
     }
 
-    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32;3], geometry: rustudio_core::terrain::GrassGeometry) {
+    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32; 3], geometry: rustudio_core::terrain::GrassGeometry) {
         let mut vertices = Vec::new();
         let mut ranges = Vec::new();
         for cell in geometry.cells {
@@ -4824,13 +5070,17 @@ impl Renderer {
             let mut ordinals = Vec::new();
             for (ordinal, first) in cell.batch.blades {
                 ordinals.push(ordinal);
-                vertices.extend_from_slice(&geometry.vertices[first..first+6]);
+                vertices.extend_from_slice(&geometry.vertices[first..first + 3]);
             }
-            ranges.push(GrassRange {start, ordinals, allocated:cell.batch.allocated, near:cell.near, lo:cell.lo, hi:cell.hi});
+            ranges.push(GrassRange { start, ordinals, allocated: cell.batch.allocated, near: cell.near, lo: cell.lo, hi: cell.hi });
         }
-        if ranges.is_empty() { vertices = geometry.vertices; }
+        if ranges.is_empty() {
+            vertices = geometry.vertices;
+        }
         self.set_terrain_grass(device, key, &vertices);
-        if let Some(chunk) = self.terrain_grass.get_mut(&key) {chunk.grass_ranges = ranges;}
+        if let Some(chunk) = self.terrain_grass.get_mut(&key) {
+            chunk.grass_ranges = ranges;
+        }
     }
 
     /// Triangles in the drawn terrain chunks.
@@ -4867,7 +5117,9 @@ impl Renderer {
         self.materials.layers.insert(maps.pack, layer);
         let low_vram = crate::gpu_caps::is_low_vram_global();
         let target_size = if low_vram {
-            (crate::matpack::LAYER_SIZE / 2).max(256)
+            (crate::matpack::LAYER_SIZE / 2)
+                .max(256)
+                .min(crate::matpack::LAYER_SIZE)
         } else {
             crate::matpack::LAYER_SIZE
         };
@@ -4878,8 +5130,9 @@ impl Renderer {
             } else {
                 need.next_power_of_two().max(4)
             };
+            let param_layers = self.materials.param_layers;
             let params = std::mem::take(&mut self.materials.params);
-            let mut grown = MaterialArrays::with_params(device, target_size, cap, params);
+            let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);
             grown.layers = std::mem::take(&mut self.materials.layers);
             grown.cpu = std::mem::take(&mut self.materials.cpu);
             // The layers already there are copied on the GPU (their maps
@@ -4900,7 +5153,7 @@ impl Renderer {
         let Ok(l) = usize::try_from(layer) else {
             return;
         };
-        if l >= MAT_PARAM_LAYERS { return; }
+        if l >= self.materials.param_layers { return; }
         let mut full = [p[0], p[1], [1.0, 1.0, 1.0, 0.0], [0.0; 4], [1.0, 1.0, 1.0, 0.0]];
         full[1][2] = 4.0;
         full[1][3] = 1.0;
@@ -4928,6 +5181,7 @@ impl Renderer {
     ) {
         self.sky_gen = self.sky_gen.wrapping_add(1);
         self.sky_env_key = None;
+        self.sky_env_job = None;
         self.sky_base_raw = None;
         match mipped {
             Some(f) if size > 0 => {
@@ -4951,7 +5205,7 @@ impl Renderer {
                             let o = face * face_len + base_off;
                             raw.extend_from_slice(&f[o..o + bytes]);
                         }
-                        self.sky_base_raw = Some(raw);
+                        self.sky_base_raw = Some(std::sync::Arc::new(raw));
                     }
                 }
             }
@@ -4964,144 +5218,98 @@ impl Renderer {
     /// `PrefilteredEnvTexture` when an Atmosphere is active: evaluates
     /// `AdvSkyLinearEnvFS` (sky + haze + sun glare) at 128px, then builds
     /// the filtered mip levels.
+    fn upload_sky_env_mips(&self, queue: &wgpu::Queue, base: u32, mips: Vec<(u32, Vec<u8>)>) {
+        for (i, (w, bytes)) in mips.into_iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.sky_tex,
+                    mip_level: base + i as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(w),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: w,
+                    depth_or_array_layers: 6,
+                },
+            );
+        }
+    }
+
     fn update_sky_env(&mut self, queue: &wgpu::Queue, globals: &mut Globals) {
+        // Collect any finished background prefilter first.
+        if let Some((_, rx)) = &self.sky_env_job {
+            match rx.try_recv() {
+                Ok((gen, base, key, mips)) => {
+                    self.sky_env_job = None;
+                    if gen == self.sky_gen {
+                        self.upload_sky_env_mips(queue, base, mips);
+                        self.sky_env_key = key;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.sky_env_job = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let pre = rustudio_core::mech::ENV_PREFILTER_SIZE;
         let active = globals.atmos[3] > 0.5 && globals.params[3] > 0.5 && self.sky_size >= pre * 2;
-        if active {
-            let Some(base_raw) = self.sky_base_raw.as_deref() else {
+        let desired_key = if active {
+            if self.sky_base_raw.is_none() {
                 globals.atmos_glare[3] = 0.0;
                 return;
-            };
-            let key = SkyEnvKey::from_globals(self.sky_gen, globals);
-            if self.sky_env_key != Some(key) {
-                let base = (self.sky_size / pre).trailing_zeros();
-                let mips = prefilter_env_mips(base_raw, pre, Some(globals));
-                for (i, (w, bytes)) in mips.into_iter().enumerate() {
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.sky_tex,
-                            mip_level: base + i as u32,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &bytes,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w * 4),
-                            rows_per_image: Some(w),
-                        },
-                        wgpu::Extent3d {
-                            width: w,
-                            height: w,
-                            depth_or_array_layers: 6,
-                        },
-                    );
-                }
-                self.sky_env_key = Some(key);
             }
-            globals.atmos_glare[3] = 1.0;
+            Some(SkyEnvKey::from_globals(self.sky_gen, globals))
         } else {
-            globals.atmos_glare[3] = 0.0;
-            if self.sky_env_key.take().is_some() {
-                if let Some(base_raw) = self.sky_base_raw.as_deref() {
-                    let base = (self.sky_size / pre).trailing_zeros();
-                    let mips = prefilter_env_mips(base_raw, pre, None);
-                    for (i, (w, bytes)) in mips.into_iter().enumerate() {
-                        queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &self.sky_tex,
-                                mip_level: base + i as u32,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &bytes,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(w * 4),
-                                rows_per_image: Some(w),
-                            },
-                            wgpu::Extent3d {
-                                width: w,
-                                height: w,
-                                depth_or_array_layers: 6,
-                            },
-                        );
+            None
+        };
+        if self.sky_env_key != desired_key {
+            if let Some(base_raw) = self.sky_base_raw.clone() {
+                let base = (self.sky_size / pre).trailing_zeros();
+                let sync = cfg!(target_arch = "wasm32") || rustudio_core::assets::sync_decode() || rbx_dom_weak::deterministic();
+                if sync {
+                    let mips = prefilter_env_mips(&base_raw, pre, active.then_some(globals));
+                    self.upload_sky_env_mips(queue, base, mips);
+                    self.sky_env_key = desired_key;
+                } else if self.sky_env_job.is_none() {
+                    // Run GGX cubemap prefiltering off the main thread (one job
+                    // at a time so continuous clock changes coalesce cleanly).
+                    let sky_gen = self.sky_gen;
+                    let atmos = active.then_some(*globals);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let job_raw = base_raw.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("rustudio-sky-env".into())
+                        .spawn(move || {
+                            let mips = prefilter_env_mips(&job_raw, pre, atmos.as_ref());
+                            let _ = tx.send((sky_gen, base, desired_key, mips));
+                        });
+                    if spawned.is_ok() {
+                        self.sky_env_job = Some((desired_key, rx));
+                    } else {
+                        let mips = prefilter_env_mips(&base_raw, pre, atmos.as_ref());
+                        self.upload_sky_env_mips(queue, base, mips);
+                        self.sky_env_key = desired_key;
                     }
                 }
             }
         }
+        globals.atmos_glare[3] = if active && self.sky_env_key.is_some() { 1.0 } else { 0.0 };
     }
 
-    /// Uploads the light grid (lightgrid.rs: skylight and sun bytes, X, then Z, then Y).
-    pub fn set_lightgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (2 * nx * ny * nz) as usize {
-            return;
+    /// Takes a light grid upload (lightgrid_gpu.rs): its copies are recorded
+    /// first thing in the next frame's encoder.
+    pub fn upload_lightgrid(&mut self, up: crate::lightgrid_gpu::GridUpload) {
+        if !up.is_empty() {
+            self.grid_uploads.push(up);
         }
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.lightgrid_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(2 * nx),
-                rows_per_image: Some(nz),
-            },
-            wgpu::Extent3d {
-                width: nx,
-                height: nz,
-                depth_or_array_layers: ny,
-            },
-        );
-    }
-
-    /// Uploads the voxels `lo..=hi` of the light grid from the whole grid's
-    /// bytes `data` (as `set_lightgrid` takes them).
-    pub fn set_lightgrid_region(&mut self, queue: &wgpu::Queue, data: &[u8], lo: [usize; 3], hi: [usize; 3]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (2 * nx * ny * nz) as usize || (0..3).any(|k| lo[k] > hi[k]) {
-            return;
-        }
-        let size = [0, 1, 2].map(|k| (hi[k] - lo[k] + 1) as u32);
-        // (the texture is X, Z, Y: rows of X along Z, layers along Y)
-        let offset = 2 * ((lo[1] as u64 * nz as u64 + lo[2] as u64) * nx as u64 + lo[0] as u64);
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.lightgrid_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: lo[0] as u32, y: lo[2] as u32, z: lo[1] as u32 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(2 * nx), rows_per_image: Some(nz) },
-            wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] },
-        );
-    }
-
-    pub fn set_localgrid(&mut self, queue: &wgpu::Queue, data: &[u8]) {
-        let [nx, ny, nz] = crate::lightgrid::dims().map(|n| n as u32);
-        if data.len() != (nx * ny * nz * 4) as usize { return; }
-        queue.write_texture(wgpu::TexelCopyTextureInfo {
-            texture: &self.localgrid_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        }, data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(nx * 4), rows_per_image: Some(nz) },
-        wgpu::Extent3d { width: nx, height: nz, depth_or_array_layers: ny });
-    }
-
-    /// Uploads part of the local light channel (lightgrid::LocalPatch).
-    pub fn set_localgrid_region(&mut self, queue: &wgpu::Queue, p: &crate::lightgrid::LocalPatch) {
-        let size = [0, 1, 2].map(|k| (p.hi[k] - p.lo[k] + 1) as u32);
-        if p.data.len() != (size[0] * size[1] * size[2] * 4) as usize { return; }
-        queue.write_texture(wgpu::TexelCopyTextureInfo {
-            texture: &self.localgrid_tex, mip_level: 0,
-            origin: wgpu::Origin3d { x: p.lo[0] as u32, y: p.lo[2] as u32, z: p.lo[1] as u32 },
-            aspect: wgpu::TextureAspect::All,
-        }, &p.data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: Some(size[2]) },
-        wgpu::Extent3d { width: size[0], height: size[2], depth_or_array_layers: size[1] });
     }
 
     /// Uploads the parts' light occupancy (lightocc.rs: X, then Y, then Z).
@@ -5148,21 +5356,21 @@ impl Renderer {
     fn ensure_pipelines(&mut self, rs: &egui_wgpu::RenderState, samples: u32) -> &ViewportPipelines {
         let slot = sample_slot(samples);
         if self.pipelines[slot].is_none() {
-            // (the worker's, when it is about to deliver this set: the same
-            // pipelines, warmup.rs)
-            if self.warm.is_some() {
-                let _p = rustudio_core::bench::scope("r_pipelines_wait");
-                let items = self.warm.as_mut().map(|w| w.wait_viewport(samples)).unwrap_or_default();
-                for item in items {
-                    self.install_warmed(item);
+            if samples == 1 {
+                // (the worker's, when it was started: the same pipelines)
+                if let Some(rx) = self.lower_pending.take() {
+                    let _p = rustudio_core::bench::scope("r_pipelines_wait");
+                    if let Ok(p) = rx.recv() {
+                        self.pipelines[slot] = Some(p);
+                    }
                 }
             }
             if self.pipelines[slot].is_none() {
-                self.warm_local(warmup::Kind::Viewport, samples);
                 let t0 = Instant::now();
                 let made = ViewportPipelines::new(
                     &rs.device, &rs.queue, &self.globals_layout, &self.tex_layout, &self.glass_layout,
-                    &self.terrain_layout, samples, self.reduced,
+                    &self.terrain_layout, samples, self.reduced, self.caps.storage_buffers(),
+                    full_mat_params(&self.caps),
                 );
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
@@ -5316,8 +5524,8 @@ impl Renderer {
                 | wgpu::TextureUsages::COPY_SRC,
         );
         let display_view = display.create_view(&Default::default());
-        let val_err = crate::gpu_caps::block_on(val_scope.pop());
-        let oom_err = crate::gpu_caps::block_on(oom_scope.pop());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
         if let Some(err) = oom_err {
             crate::gpu_health::mark_oom("viewport target", &err.to_string());
             return false;
@@ -5325,11 +5533,6 @@ impl Renderer {
         if let Some(err) = val_err {
             log::warn!(target: "rustudio::gpu", "viewport target creation failed ({samples}x {}x{}): {err}", size[0], size[1]);
             return false;
-        }
-        if !self.postfx.has_depth_pipes(samples) {
-            if let Some(w) = self.warm.as_mut() {
-                w.mark_local(warmup::Kind::PostfxDepth, samples);
-            }
         }
         self.postfx.rebuild_targets(device, size, samples, &hdr_view, &depth_view);
         let mut egui_renderer = rs.renderer.write();
@@ -5373,8 +5576,9 @@ impl Renderer {
     }
 
     /// World GUIs and effects enter the HDR scene before bloom, DoF and
-    /// colour correction (UILitFogFS / ParticleCustomFS). AlwaysOnTop and
-    /// screen GUIs are composed separately by egui.
+    /// colour correction (UILitFogFS / ParticleCustomFS), recorded for
+    /// `finish_frame`, which then draws the post chain once over them.
+    /// AlwaysOnTop and screen GUIs are composed separately by egui.
     pub fn draw_world_gui(
         &mut self,
         rs: &egui_wgpu::RenderState,
@@ -5383,17 +5587,23 @@ impl Renderer {
         fx: Option<&crate::world_gui::FxFrame>,
         tone_curve: Option<[f32; 5]>,
     ) {
-        let owed = std::mem::take(&mut self.postfx_owed);
-        let Some(t) = self.target.as_ref() else { return };
+        let Some(t) = self.target.as_ref().filter(|_| self.post_due) else { return };
+        // WorldGuiPass binds read-only storage buffers in the vertex stage
+        // (local lights + glass list). WebGL2 lacks VERTEX_STORAGE, so skip
+        // creating the pipeline there to avoid validation errors.
+        if !rs
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
+            || rs.device.limits().max_storage_buffers_per_shader_stage < 3
+        {
+            return;
+        }
         let slot = sample_slot(t.samples);
         for (i, other) in self.world_gui.iter_mut().enumerate() {
             if i != slot {
                 *other = None;
-            }
-        }
-        if self.world_gui[slot].is_none() {
-            if let Some(w) = self.warm.as_mut() {
-                w.mark_local(warmup::Kind::WorldGui, t.samples);
             }
         }
         let pass = self.world_gui[slot]
@@ -5407,25 +5617,36 @@ impl Renderer {
         // (effects light themselves from the frame's local lights)
         pass.lights = self.lights_buf.clone();
         pass.n_lights = self.gui_n_lights;
-        let drew = pass.effects(rs, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
-        if drew || owed {
-            self.finish_again(rs, owed);
-        }
+        let encoder = self
+            .post_encoder
+            .get_or_insert_with(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        pass.effects(rs, encoder, &t.hdr_view, t.size, &t.depth, batches, fx, tone_curve, self.gui_fog.0, self.gui_fog.1, self.gui_exposure);
     }
 
-    /// The post-processing `render` left to `draw_world_gui`, when the
-    /// caller drew nothing in between and now draws over the display
-    /// image (or starts the next frame).
-    fn settle_postfx(&mut self, rs: &egui_wgpu::RenderState) {
-        if std::mem::take(&mut self.postfx_owed) {
-            self.finish_again(rs, true);
+    /// Records the post chain of the frame `render` recorded (PostFx:
+    /// bloom, blur, sun rays, DoF, the display image), over the HDR image
+    /// as the world GUIs and effects left it, and hands it to the render
+    /// thread. Every `render` is followed by one, before anything draws on
+    /// the display image (highlights, adornments).
+    pub fn finish_frame(&mut self, rs: &egui_wgpu::RenderState) {
+        if !std::mem::take(&mut self.post_due) {
+            return;
         }
+        let mut encoder = self
+            .post_encoder
+            .take()
+            .unwrap_or_else(|| rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("viewport post") }));
+        if let Some(target) = self.target.as_ref() {
+            // (its uniforms are written to the queue here, and land before
+            // the submit that carries these commands)
+            self.postfx.encode(&rs.device, &rs.queue, &mut encoder, &target.display_view, &self.last_postfx, true);
+        }
+        crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
 
     /// Highlights over the finished image (highlight.rs): each one's parts
     /// as drawn this frame (their deformed / clothed meshes included).
     pub fn draw_highlights(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDraw]) {
-        self.settle_postfx(rs);
         if list.is_empty() {
             return;
         }
@@ -5435,11 +5656,6 @@ impl Renderer {
         for (i, other) in self.highlight.iter_mut().enumerate() {
             if i != slot {
                 *other = None;
-            }
-        }
-        if self.highlight[slot].is_none() {
-            if let Some(w) = self.warm.as_mut() {
-                w.mark_local(warmup::Kind::Highlight, t.samples);
             }
         }
         let pass = self.highlight[slot].get_or_insert_with(|| {
@@ -5471,39 +5687,13 @@ impl Renderer {
     /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
     /// onto the finished image, depth-tested against the scene's depth buffer.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        self.settle_postfx(rs);
         if list.is_empty() {
             return;
         }
         let Some(t) = self.target.as_ref() else { return };
-        if self.adorn[sample_slot(t.samples)].is_none() {
-            if let Some(w) = self.warm.as_mut() {
-                w.mark_local(warmup::Kind::Adorn, t.samples);
-            }
-        }
         let pass = self.adorn[sample_slot(t.samples)]
             .get_or_insert_with(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples));
         pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, list);
-    }
-
-    /// Post-processing after world GUIs and effects are drawn into HDR:
-    /// the frame's only run (`first`: `render` left it, `postfx_after_gui`)
-    /// or a second one over `render`'s.
-    fn finish_again(&mut self, rs: &egui_wgpu::RenderState, first: bool) {
-        let _b = rustudio_core::bench::scope(if first { "fx_post" } else { "fx_post_again" });
-        let Some(target) = self.target.as_ref() else { return };
-        let mut encoder = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effects post") });
-        self.postfx.encode(
-            &rs.device,
-            &rs.queue,
-            &mut encoder,
-            &target.display_view,
-            &self.last_postfx,
-            false,
-        );
-        // (timed as one span: the marks inside `encode` belong to
-        // `render`'s encoder)
-        crate::gpu_timing::submit(&rs.device, &rs.queue, if first { "gpu: post (after gui)" } else { "gpu: post again" }, [encoder.finish()]);
     }
 
     /// The last frame's fog (`Globals::fog`) and its linear colour, as
@@ -5522,20 +5712,6 @@ impl Renderer {
         (g.fog, c)
     }
 
-    /// `render`, with the post-processing left to the `draw_world_gui`
-    /// that follows when `gui_after` (world GUIs or effects will enter the
-    /// HDR scene first: `postfx_after_gui`).
-    pub fn render_with_gui_after(
-        &mut self,
-        rs: &egui_wgpu::RenderState,
-        size: [u32; 2],
-        gui_after: bool,
-        frame: &Frame,
-    ) -> Option<egui::TextureId> {
-        self.postfx_after_gui = gui_after;
-        self.render(rs, size, frame)
-    }
-
     /// Renders a frame at `size` physical pixels; returns the texture to show.
     pub fn render(
         &mut self,
@@ -5544,13 +5720,11 @@ impl Renderer {
         frame: &Frame,
     ) -> Option<egui::TextureId> {
         let svc_t0 = Instant::now();
-        // (a caller that drew nothing after the last frame's `render`:
-        // its post-processing now, before the scene is drawn over)
-        self.settle_postfx(rs);
-        let postfx_after_gui = std::mem::take(&mut self.postfx_after_gui);
+        // (the last frame's post chain, had nobody recorded it)
+        self.finish_frame(rs);
         self.pool.flush();
-        self.poll_warmup();
-        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
+        let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
         crate::gpu_timing::set_automatic(frame.quality.is_some());
         // (bench: the Automatic level averaged over the run, and the share of
         // frames per shading tier, as "ms per frame")
@@ -5625,6 +5799,12 @@ impl Renderer {
             writeln!(f,"{}",serde_json::json!({"frame":n,"shader_time":globals.cam_pos[3],"camera":globals.cam_pos,"spheres":globals.sun_sphere,"matrices":globals.sun_casc,"rects":globals.sun_rect,"viewport":size,"wall":self.material_epoch.elapsed().as_secs_f64()})).unwrap();
         }
         self.update_sky_env(queue, &mut globals);
+        let max_lights = if self.caps.storage_buffers() {
+            rustudio_core::mech::MAX_LIGHTS
+        } else {
+            UNIFORM_MAX_LIGHTS
+        };
+        globals.params[0] = globals.params[0].min(max_lights as f32);
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.vf.base = Some(globals);
         self.gui_fog = Self::gui_fog(&frame.globals);
@@ -5810,18 +5990,23 @@ impl Renderer {
 
         drop(r_scope);
         let r_scope = rustudio_core::bench::scope("r_per_frame_cull");
-        // Per-frame items: moving, new and see-through parts.
-        let mut dyn_opaque: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_cutout: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut dyn_decal: Vec<((usize, usize), InstanceRaw)> = Vec::new();
-        let mut blended: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        // Decals / Textures on a solid (or invisible) host: part of the
-        // surface, so drawn with the opaque scene, before terrain water and
-        // glass read it. Studio's water covers a hull's Textures below the
-        // waterline (Pirate Island's Cutter); after the water they showed
-        // through it. Decals on see-through hosts stay sorted with them.
-        let mut surface_decals: Vec<(f32, (usize, usize), InstanceRaw)> = Vec::new();
-        let mut water: Vec<((usize, usize), InstanceRaw)> = Vec::new();
+        // Per-frame items: moving, new and see-through parts. Reuse persistent
+        // scratch buffers to avoid per-frame WASM heap allocations.
+        let mut scratch = std::mem::take(&mut self.cull_scratch);
+        scratch.dyn_opaque.clear();
+        scratch.dyn_cutout.clear();
+        scratch.dyn_decal.clear();
+        scratch.blended.clear();
+        scratch.surface_decals.clear();
+        scratch.water.clear();
+        scratch.overlay.clear();
+        scratch.raw.clear();
+        let dyn_opaque = &mut scratch.dyn_opaque;
+        let dyn_cutout = &mut scratch.dyn_cutout;
+        let dyn_decal = &mut scratch.dyn_decal;
+        let blended = &mut scratch.blended;
+        let surface_decals = &mut scratch.surface_decals;
+        let water = &mut scratch.water;
         // Terrain water's whole box is in view (its pieces may all be culled):
         // the frame still takes the water path, as with the water drawn whole.
         let mut water_seen = false;
@@ -5870,10 +6055,10 @@ impl Renderer {
                     b.add_sphere(d.xf.pos, rad);
                 };
                 match pass_of(d) {
-                    Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw)),
+                    Some(Pass::Opaque) => dyn_opaque.push((draw_key(d), raw, rad)),
                     Some(Pass::Cutout) => {
                         see_bound(&mut see_bounds);
-                        dyn_cutout.push((draw_key(d), raw))
+                        dyn_cutout.push((draw_key(d), raw, rad))
                     }
                     Some(Pass::Decal) => {
                         see_bound(&mut see_bounds);
@@ -5911,14 +6096,14 @@ impl Renderer {
         let r_scope = rustudio_core::bench::scope("r_sort_upload");
         // (stable sorts of indices: the same order as sorting the 144-byte
         // instances in place, without moving them around)
-        sort_stable_by(&mut dyn_opaque, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_cutout, |a, b| a.0.cmp(&b.0));
-        sort_stable_by(&mut dyn_decal, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_opaque, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_cutout, |a, b| a.0.cmp(&b.0));
+        sort_stable_by(dyn_decal, |a, b| a.0.cmp(&b.0));
         // Glass samples the opaque scene and must precede other transparents.
         // Preserve the existing back-to-front distance order within each group.
-        sort_stable_by(&mut blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
+        sort_stable_by(blended, |a, b| transparent_order(a.2.extra[0], a.0, b.2.extra[0], b.0));
         // Back to front; equal distances keep source order (stable sort).
-        sort_stable_by(&mut surface_decals, |a, b| b.0.total_cmp(&a.0));
+        sort_stable_by(surface_decals, |a, b| b.0.total_cmp(&a.0));
         for d in frame.overlay.iter().filter(|d| shows(d)) {
             if self.meshes.get(mesh_slot(d)).is_some_and(|m| m.storage) {
                 see_bounds.set_full();
@@ -5926,22 +6111,31 @@ impl Renderer {
             see_bounds.add_sphere(d.xf.pos, radius_of(d));
         }
         let see_rects = see_bounds.rects();
-        let overlay: Vec<((usize, usize), InstanceRaw)> = frame
-            .overlay
-            .iter()
-            .filter(|d| shows(d))
-            .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0)))
-            .collect();
-        let raw: Vec<InstanceRaw> = dyn_opaque
-            .iter()
-            .map(|e| e.1)
-            .chain(dyn_cutout.iter().map(|e| e.1))
-            .chain(dyn_decal.iter().map(|e| e.1))
-            .chain(surface_decals.iter().map(|e| e.2))
-            .chain(blended.iter().map(|e| e.2))
-            .chain(overlay.iter().map(|e| e.1))
-            .chain(water.iter().map(|e| e.1))
-            .collect();
+        let overlay = &mut scratch.overlay;
+        overlay.extend(
+            frame
+                .overlay
+                .iter()
+                .filter(|d| shows(d))
+                .map(|d| (draw_key(d), to_raw(&PartDraw { hover: true, ..*d }, 0.0))),
+        );
+        let raw = &mut scratch.raw;
+        raw.reserve(
+            dyn_opaque.len()
+                + dyn_cutout.len()
+                + dyn_decal.len()
+                + surface_decals.len()
+                + blended.len()
+                + overlay.len()
+                + water.len(),
+        );
+        raw.extend(dyn_opaque.iter().map(|e| e.1));
+        raw.extend(dyn_cutout.iter().map(|e| e.1));
+        raw.extend(dyn_decal.iter().map(|e| e.1));
+        raw.extend(surface_decals.iter().map(|e| e.2));
+        raw.extend(blended.iter().map(|e| e.2));
+        raw.extend(overlay.iter().map(|e| e.1));
+        raw.extend(water.iter().map(|e| e.1));
         if raw.len() > self.instance_cap {
             self.instance_cap = raw.len().next_power_of_two();
             self.instance_buf = Self::make_buf(
@@ -5951,7 +6145,7 @@ impl Renderer {
             );
         }
         if !raw.is_empty() {
-            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&raw));
+            queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(raw));
         }
         // Runs of equal keys in a per-frame list → (key, start, end) in `raw`.
         let runs = |keys: &mut dyn Iterator<Item = (usize, usize)>,
@@ -5984,6 +6178,11 @@ impl Renderer {
         let overlay_runs = runs(&mut overlay.iter().map(|e| e.0), base);
         base += overlay.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
+        let has_glass = glass_count > 0;
+        // See-through Neon blends against the opaque snapshot too
+        // (shader.wgsl neon_over_scene).
+        let has_neon = blended[glass_count..].iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
+        let raw_len = raw.len();
         stats.items = self.items.len();
         stats.static_instances = self.st.raw.len() - self.st.hidden;
         stats.batches = self.st.batches.len();
@@ -5992,7 +6191,7 @@ impl Renderer {
             .iter()
             .map(|r| (r.3 - r.2) as usize)
             .sum::<usize>()
-            + raw.len();
+            + raw_len;
         if frame.lines.len() > self.line_cap {
             self.line_cap = frame.lines.len().next_power_of_two();
             self.line_buf = Self::make_buf(
@@ -6006,7 +6205,12 @@ impl Renderer {
         }
 
         drop(r_scope);
-        let n_lights = frame.lights.len().min(rustudio_core::mech::MAX_LIGHTS);
+        let max_lights = if self.caps.storage_buffers() {
+            rustudio_core::mech::MAX_LIGHTS
+        } else {
+            UNIFORM_MAX_LIGHTS
+        };
+        let n_lights = frame.lights.len().min(max_lights);
         self.gui_n_lights = n_lights as u32;
         if n_lights > 0 {
             queue.write_buffer(
@@ -6021,13 +6225,38 @@ impl Renderer {
         let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GRASS_SHADOW").is_none());
-        let sun_due = if frame.shadows {
+        let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
+        let mut sun_due = if frame.shadows {
             self.sun.upload(queue, &frame.sun_cascades);
-            self.sun.plan(&frame.sun_cascades, scene_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty() || !self.terrain_grass.is_empty())
+            // Grass shadow casters pass wind=false (static), so grass chunks
+            // do not force continuous shadow redraws while idle.
+            self.sun.plan(&frame.sun_cascades, scene_gen, !opaque_runs.is_empty() || !cutout_runs.is_empty())
         } else {
             self.sun.forget();
             [false; crate::sun_shadow::CASCADES]
         };
+        if frame.shadows && grass_shadows && self.grass_shadow_gen != self.last_grass_shadow_gen {
+            self.last_grass_shadow_gen = self.grass_shadow_gen;
+            sun_due[0] = true;
+            if sun_due.len() > 1 {
+                sun_due[1] = true;
+            }
+        }
+
+        // Upgrade water from flat fallback normals once background Studio assets
+        // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
+        if let (Some(vp), Some(tgt)) = (
+            self.pipelines[sample_slot(samples)].as_mut(),
+            self.target.as_mut(),
+        ) {
+            if vp.water.try_reload_normals(device, queue) {
+                tgt.water_bg = vp.water.bind(
+                    device,
+                    &tgt.scene_copy.create_view(&Default::default()),
+                    &tgt.depth,
+                );
+            }
+        }
 
         let target = self.target.as_ref()?;
         let viewport = self.pipelines[sample_slot(samples)].as_ref()?;
@@ -6038,6 +6267,11 @@ impl Renderer {
             label: Some("viewport"),
         });
         crate::gpu_timing::begin(device, queue, &mut encoder);
+        // The light grid's new voxels (written off this thread), before
+        // anything samples the grid.
+        for up in self.grid_uploads.drain(..) {
+            up.encode(&mut encoder, &self.lightgrid_tex, &self.localgrid_tex);
+        }
         // Skinned parts' vertices for this frame, before anything draws them.
         self.skin.encode(&mut encoder);
         crate::gpu_timing::mark(&mut encoder, "gpu: skinning");
@@ -6047,13 +6281,16 @@ impl Renderer {
                     Some((layout, bg)) => (layout, bg),
                     None => (&self.globals_layout, &self.globals_bg),
                 };
-                if self.clouds[cloud_slot].is_none() {
-                    if let Some(w) = self.warm.as_mut() {
-                        w.mark_local(warmup::Kind::Clouds, samples);
-                    }
-                }
                 let clouds = self.clouds[cloud_slot].get_or_insert_with(|| {
-                    crate::clouds::CloudsGpu::new(device, queue, globals_layout, &shader_source(self.reduced), HDR_FORMAT, DEPTH_FORMAT, samples)
+                    crate::clouds::CloudsGpu::new(
+                        device,
+                        queue,
+                        globals_layout,
+                        &shader_source(self.reduced, self.caps.storage_buffers(), full_mat_params(&self.caps)),
+                        HDR_FORMAT,
+                        DEPTH_FORMAT,
+                        samples,
+                    )
                 });
                 clouds.encode(device, queue, &mut encoder, globals_bg, look, -frame.globals.sun_dir[1], target.size);
             }
@@ -6072,6 +6309,28 @@ impl Renderer {
             // Casters: static opaque cells that can reach the cascade's box
             // (trimmed like the view), plus this frame's moving opaque parts.
             let sp = frustum(cascade.caster_view_proj());
+            // This frame's moving casters that can reach the cascade's box
+            // (a skinned mesh's vertices can leave its box: kept). Each box
+            // holds only part of the view, cascade 0 the nearest studs (in a
+            // crowded scene twice as many shadow draws as view draws). Cutout
+            // instances follow the opaque ones in instance_buf.
+            let moving = |list: &[((usize, usize), InstanceRaw, f32)], base: u32| {
+                let mut ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+                for (i, (key, raw, rad)) in list.iter().enumerate() {
+                    let (centre, rad) = raw_sphere(raw, *rad);
+                    if !sphere_visible(&sp, centre, rad) && !self.meshes.get(key.0).is_some_and(|m| m.storage) {
+                        continue;
+                    }
+                    let at = base + i as u32;
+                    match ranges.last_mut() {
+                        Some(l) if l.0 == *key && l.2 == at => l.2 = at + 1,
+                        _ => ranges.push((*key, at, at + 1)),
+                    }
+                }
+                ranges
+            };
+            let moving_ranges = moving(&dyn_opaque, 0);
+            let moving_cutout_ranges = moving(&dyn_cutout, dyn_opaque.len() as u32);
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             // Small casters are trimmed by their distance from the camera. At
@@ -6096,7 +6355,8 @@ impl Renderer {
                     _ => dst.push((b.key, b.start, b.start + n)),
                 }
             }
-            let side = cascade.tile.min(SHADOW_SIZE);
+            let max_shadow = SHADOW_SIZE.min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let side = self.sun.tile_side(cascade.tile).min(max_shadow);
             let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str| {
                 let mut pass = encoder
                     .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -6127,24 +6387,45 @@ impl Renderer {
                 }
             };
             let terrain = |pass: &mut wgpu::RenderPass, solid: bool| {
+                // Grass blades are sub-texel noise in far cascades 2 & 3.
+                if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
+                    return;
+                }
+                if solid && self.terrain_chunks.is_empty() {
+                    return;
+                }
+                pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
                 let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
                     Box::new(self.terrain_chunks.values())
                 } else {
-                    Box::new(self.terrain_grass.values().filter(|_| grass_shadows))
+                    Box::new(self.terrain_grass.values())
                 };
                 for c in chunks {
-                    pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
-                    if box_visible(&sp, c.lo, c.hi) {
+                    if !box_visible(&sp, c.lo, c.hi) {
+                        continue;
+                    }
+                    if c.grass_ranges.is_empty() {
                         rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (c.count / 3) as u64);
                         draw_top::add(1 + ci as u8, usize::MAX, (c.count / 3) as u64, 1);
                         pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        if c.grass_ranges.is_empty() {
-                            pass.draw(0..c.count, 0..1);
-                        } else {
-                            for range in &c.grass_ranges {
-                                let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                                pass.draw(range.start..range.start + range.count(camera), 0..1);
+                        pass.draw(0..c.count, 0..1);
+                    } else {
+                        let mut bound = false;
+                        for range in &c.grass_ranges {
+                            if !box_visible(&sp, range.lo, range.hi) {
+                                continue;
                             }
+                            let count = range.count_scaled(cascade.centre, grass_radius_scale);
+                            if count == 0 {
+                                continue;
+                            }
+                            if !bound {
+                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                bound = true;
+                            }
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (count / 3) as u64);
+                            draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
+                            pass.draw(range.start..range.start + count, 0..1);
                         }
                     }
                 }
@@ -6224,16 +6505,16 @@ impl Renderer {
                     }
                 }
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                for r in &opaque_runs {
+                for r in &moving_ranges {
                     cast(pass, r.0, r.1..r.2);
                 }
                 if ci > 0 && SunCache::on() && !shadow_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, Some(true));
                 }
-                if !cutout_runs.is_empty() {
+                if !moving_cutout_ranges.is_empty() {
                     pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                    cast_cutout_list(pass, &cutout_runs, None);
+                    cast_cutout_list(pass, &moving_cutout_ranges, None);
                 }
                 terrain(pass, false);
             };
@@ -6303,8 +6584,8 @@ impl Renderer {
                 }
                 h.finish()
             };
-            // (the reduced binding set has no light shadow atlas to read)
-            if !self.reduced && !slots.is_empty() && self.lshadow.key != Some(key) {
+            // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
+            if !self.reduced && !self.lshadow.disabled && !slots.is_empty() && self.lshadow.key != Some(key) {
                 self.lshadow.key = Some(key);
                 let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS;
                 let mut slot_data = vec![0f32; n * 100];
@@ -6433,10 +6714,6 @@ impl Renderer {
         // With terrain water in view the scene is drawn in three passes:
         // the opaque scene; then (after copying its colour) the water,
         // which looks through it; then decals and see-through parts.
-        let has_glass = blended.iter().any(|e| (e.2.extra[0] as u32 & 7) == 3);
-        // See-through Neon blends against the opaque snapshot too
-        // (shader.wgsl neon_over_scene).
-        let has_neon = blended.iter().any(|e| (e.2.extra[0] as u32 & 7) == 1);
         let split = water_seen || !water_runs.is_empty() || has_glass || has_neon;
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
@@ -6826,28 +7103,80 @@ impl Renderer {
                 pass.set_pipeline(opaque_pipe(r.0, &raw[r.1 as usize..r.2 as usize]));
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
-            // Terrain chunks in view.
-            if !self.terrain_chunks.is_empty() {
-                let terrain = if globals.perf[3] > 0.5 && globals.perf[0] < 1.5 {
-                    viewport.terrain_low.as_ref().unwrap_or(&viewport.terrain)
-                } else {
-                    &viewport.terrain
-                };
-                pass.set_pipeline(terrain);
+            // Terrain chunks and decoration grass in view.
+            if !self.terrain_chunks.is_empty() || !self.terrain_grass.is_empty() {
+                let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
-                for c in self.terrain_chunks.values().chain(self.terrain_grass.values()) {
-                    if box_visible(&planes, c.lo, c.hi)
-                        && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
-                        && !self.occlusion.is_occluded(c.lo, c.hi)
-                    {
-                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        if c.grass_ranges.is_empty() { pass.draw(0..c.count, 0..1); }
-                        else { for range in &c.grass_ranges {
-                            let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                            pass.draw(range.start..range.start + range.count(camera), 0..1);
-                        }}
+                if !self.terrain_chunks.is_empty() {
+                    let terrain = if use_low {
+                        viewport.terrain_low.as_ref().unwrap_or(&viewport.terrain)
+                    } else {
+                        &viewport.terrain
+                    };
+                    pass.set_pipeline(terrain);
+                    for c in self.terrain_chunks.values() {
+                        if box_visible(&planes, c.lo, c.hi)
+                            && (frame.quality.is_none() || box_distance(cam, c.lo, c.hi) <= draw_distance)
+                            && !self.occlusion.is_occluded(c.lo, c.hi)
+                        {
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                            pass.draw(0..c.count, 0..1);
+                        }
+                    }
+                }
+                if !self.terrain_grass.is_empty() {
+                    let grass_pipe = if use_low {
+                        viewport.grass_low.as_ref().unwrap_or(&viewport.grass)
+                    } else {
+                        &viewport.grass
+                    };
+                    pass.set_pipeline(grass_pipe);
+                    let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
+                    let mut grass_order: Vec<(f32, &TerrainChunk)> = self
+                        .terrain_grass
+                        .values()
+                        .filter_map(|c| {
+                            if !box_visible(&planes, c.lo, c.hi) {
+                                return None;
+                            }
+                            let dist = box_distance(cam, c.lo, c.hi);
+                            if (frame.quality.is_some() && dist > draw_distance)
+                                || dist >= rustudio_core::mech::GRASS_RADIUS * grass_radius_scale
+                                || self.occlusion.is_occluded(c.lo, c.hi)
+                            {
+                                return None;
+                            }
+                            Some((dist, c))
+                        })
+                        .collect();
+                    grass_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    for (_, c) in grass_order {
+                        if c.grass_ranges.is_empty() {
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
+                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                            pass.draw(0..c.count, 0..1);
+                        } else {
+                            let mut bound = false;
+                            for range in &c.grass_ranges {
+                                if !box_visible(&planes, range.lo, range.hi) {
+                                    continue;
+                                }
+                                let count = range.count_scaled(camera, grass_radius_scale);
+                                if count == 0 {
+                                    continue;
+                                }
+                                if !bound {
+                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
+                                    bound = true;
+                                }
+                                rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (count / 3) as u64);
+                                draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                                pass.draw(range.start..range.start + count, 0..1);
+                            }
+                        }
                     }
                 }
                 pass.set_bind_group(1, &self.textures[0], &[]);
@@ -6911,8 +7240,8 @@ impl Renderer {
             }
             if !encoded {
                 surface_decals(&mut pass, &mut calls);
-                lines(&mut pass);
                 if !split {
+                    lines(&mut pass);
                     see_through(&mut pass, &mut calls);
                 }
             }
@@ -6996,6 +7325,7 @@ impl Renderer {
                 let mut pass = scene_pass(&mut encoder, "see-through", false, true, true);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 see_through(&mut pass, &mut calls);
+                lines(&mut pass);
             }
         }
         if encoded {
@@ -7060,31 +7390,16 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
-        if postfx_after_gui {
-            // (the scene span for Automatic quality ends here; the post
-            // run's own is added to it: gpu_timing.rs `scene_label`)
-            crate::gpu_timing::mark(&mut encoder, "gpu: scene");
-            self.postfx_owed = true;
-        } else {
-            self.postfx.encode(
-                device,
-                queue,
-                &mut encoder,
-                &target.display_view,
-                &self.last_postfx,
-                true,
-            );
-        }
+        // The post chain (PostFx) waits for the world GUIs and effects
+        // (`draw_world_gui`): `finish_frame` records it once, after them.
+        self.post_due = true;
         self.probe.flush(queue);
-        let r_scope = rustudio_core::bench::scope("r_finish");
-        let commands = encoder.finish();
-        drop(r_scope);
-        let r_scope = rustudio_core::bench::scope("r_submit");
-        queue.submit([commands]);
-        drop(r_scope);
-        if let Some(c) = self.clouds[cloud_slot].as_mut() {
-            c.after_submit();
-        }
+        self.cull_scratch = scratch;
+        // Prepare ends here: the render thread finishes (encodes) these
+        // passes while this thread goes on with the frame, and submits them
+        // with the post chain (RenderView::renderPerform, render_thread.rs).
+        let after = self.clouds[cloud_slot].as_mut().and_then(|c| c.after_submit());
+        crate::render_thread::finish(queue, vec![encoder], after);
         self.stats = stats;
         rustudio_core::bench::perf::end_frame(svc_t0.elapsed().as_secs_f64(), 0.0);
         draw_top::end_frame();
@@ -7417,7 +7732,7 @@ impl Renderer {
         } else {
             Mesh::upload_pooled(&mut self.pool, device, "loaded mesh", &verts, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, None)
         };
-        let mesh = if let Some(err) = crate::gpu_caps::block_on(oom_scope.pop()) {
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("loaded mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
@@ -7436,7 +7751,7 @@ impl Renderer {
             contents: bytemuck::cast_slice(verts),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
-        let mesh = if let Some(err) = crate::gpu_caps::block_on(oom_scope.pop()) {
+        let mesh = if let Some(err) = crate::gpu_caps::pop_error_scope(oom_scope) {
             crate::gpu_health::mark_oom("live mesh", &err.to_string());
             self.meshes[0].clone()
         } else {
@@ -7641,13 +7956,20 @@ impl Renderer {
         self.items_generation = self.items_generation.wrapping_add(1);
         // Studio seeds material offsets from an allocation address. A DOM
         // referent supplies the equivalent stable per-instance identity here.
-        let identity = u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0);
+        let mut identity: Option<u64> = None;
         for d in &mut draws {
             if d.mat_layer >= 0 && d.custom_mesh.is_none() && d.tex_mode == TexMode::None {
                 // Studio returns no offset for a MaterialVariant.
                 let variant = self.materials.cpu.get(d.mat_layer as usize)
                     .is_some_and(|m| rustudio_core::texture_pack::is_variant_pack(m.pack));
-                let off = if variant { [0.0; 2] } else { crate::matpack::uv_offset(d.size, d.material_id, identity) };
+                let off = if variant {
+                    [0.0; 2]
+                } else {
+                    let id = *identity.get_or_insert_with(|| {
+                        u64::from_str_radix(&r.to_string()[16..], 16).unwrap_or(0)
+                    });
+                    crate::matpack::uv_offset(d.size, d.material_id, id)
+                };
                 d.uvt[2] = off[0];
                 d.uvt[3] = off[1];
             }
@@ -7837,6 +8159,29 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+    }
+
+    /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
+    /// without rebuilding its GPU meshes.
+    pub fn rekey_item(&mut self, old: Ref, new: Ref) -> bool {
+        if old == new {
+            return self.items.contains_key(&old);
+        }
+        let Some(item) = self.items.remove(&old) else {
+            return false;
+        };
+        if self.items.contains_key(&new) {
+            self.remove_item(new);
+        }
+        self.items.insert(new, item);
+        if self.per_frame.remove(&old) {
+            self.per_frame.insert(new);
+        }
+        if self.dyn_occluders.remove(&old) {
+            self.dyn_occluders.insert(new);
+        }
+        self.items_generation = self.items_generation.wrapping_add(1);
+        true
     }
 
     pub fn clear_items(&mut self) {
@@ -8092,7 +8437,7 @@ impl Renderer {
         // same order: f32::total_cmp is the order of these bits.
         // The row (the order the draws came in) last makes every key
         // distinct, so an unstable sort of these gives the stable order.
-        let packable = keys.iter().all(|k| k.key.0 < 1 << 31 && k.key.1 < 1 << 32) && rows.len() < 1 << 32;
+        let packable = keys.iter().all(|k| (k.key.0 as u64) < (1u64 << 31) && (k.key.1 as u64) < (1u64 << 32)) && (rows.len() as u64) < (1u64 << 32);
         if packable {
             let mut packed: Vec<(u64, u64, u64)> = keys
                 .iter()
@@ -8353,12 +8698,18 @@ fn to_raw(p: &PartDraw, bias: f32) -> InstanceRaw {
     }
 }
 
+/// Maximum local lights when the adapter has no storage buffers (OpenGL 4.0 /
+/// Intel HD 4000): `lights` is bound as a fixed-size uniform array (`64 * 96 =
+/// 6144` bytes < 16 KiB).
+pub const UNIFORM_MAX_LIGHTS: usize = 64;
+
 /// shader.wgsl with the measured constants from mech.rs put in front.
 /// Globals bindings the reduced set leaves out: the local light shadow
-/// atlas (15), the BRDF table (14) and the scene probe's blend target (21).
-/// With them the part pass binds 10 + 3 + 2 textures, post 10 + 3 + 3:
-/// OpenGL's 16 texture units per pipeline.
-pub const REDUCED_BINDINGS: [u32; 3] = [14, 15, 21];
+/// atlas (15), local light shadow slots (17), the BRDF table (14) and
+/// the scene probe's blend target (21). With them the part pass binds
+/// 10 + 3 + 2 textures, post 10 + 3 + 3: OpenGL's 16 texture units per
+/// pipeline, and zero storage buffers on OpenGL 4.0 / WebGL2.
+pub const REDUCED_BINDINGS: [u32; 4] = [14, 15, 17, 21];
 
 fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -> u32) -> Vec<T> {
     if reduced {
@@ -8367,29 +8718,53 @@ fn reduce_bindings<T>(reduced: bool, mut entries: Vec<T>, binding: impl Fn(&T) -
     entries
 }
 
-/// shader.wgsl's `//#if FULL_BINDINGS` / `//#else` / `//#endif` blocks:
-/// the first branch for the full binding set, the second for the reduced
-/// one. The full source is shader.wgsl's code unchanged.
-fn select_bindings(src: &str, reduced: bool) -> String {
+/// shader.wgsl's `//#if FULL_BINDINGS` / `//#if STORAGE_LIGHTS` / `//#else` /
+/// `//#endif` blocks: the first branch when the flag is on, the second when
+/// off. The full source is shader.wgsl's code unchanged.
+fn select_bindings(src: &str, reduced: bool, storage_lights: bool, full_mat: bool) -> String {
     let mut out = String::with_capacity(src.len());
-    let mut branch: Option<bool> = None;
+    // Active block: Some((flag_enabled, in_then_branch)).
+    let mut branch: Option<(bool, bool)> = None;
     for line in src.split_inclusive('\n') {
         match line.trim() {
-            "//#if FULL_BINDINGS" => { assert!(branch.is_none(), "nested //#if FULL_BINDINGS"); branch = Some(true); continue; }
-            "//#else" => { branch = Some(false); continue; }
-            "//#endif" => { branch = None; continue; }
+            "//#if FULL_BINDINGS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((!reduced, true));
+                continue;
+            }
+            "//#if STORAGE_LIGHTS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((storage_lights, true));
+                continue;
+            }
+            "//#if FULL_MAT_PARAMS" => {
+                assert!(branch.is_none(), "nested //#if");
+                branch = Some((full_mat, true));
+                continue;
+            }
+            "//#else" => {
+                let (flag, in_then) = branch.expect("//#else without //#if");
+                assert!(in_then, "duplicate //#else");
+                branch = Some((flag, false));
+                continue;
+            }
+            "//#endif" => {
+                assert!(branch.is_some(), "//#endif without //#if");
+                branch = None;
+                continue;
+            }
             _ => {}
         }
-        if branch.is_none_or(|full| full != reduced) {
+        if branch.is_none_or(|(flag, in_then)| flag == in_then) {
             out.push_str(line);
         }
     }
-    assert!(branch.is_none(), "unterminated //#if FULL_BINDINGS");
+    assert!(branch.is_none(), "unterminated //#if");
     out
 }
 
-fn shader_source(reduced: bool) -> String {
-    select_bindings(&shader_source_all(), reduced)
+fn shader_source(reduced: bool, storage_lights: bool, full_mat: bool) -> String {
+    select_bindings(&shader_source_all(), reduced, storage_lights, full_mat)
 }
 
 fn shader_source_all() -> String {
@@ -8448,34 +8823,12 @@ fn mip_levels(w: u32, h: u32) -> u32 {
     32 - w.max(h).leading_zeros()
 }
 
-/// An RGBA8 sRGB image followed by its mip levels (each half the size,
-/// 2×2 texels averaged in linear light; alpha averaged as is).
-/// PBR maps contain linear data; gamma-correct colour mips distort normals
-/// and roughness. Keep the channels in their encoded data space.
-fn data_mip_chain(mut w: u32, mut h: u32, rgba: &[u8]) -> Vec<u8> {
-    let mut out = rgba.to_vec();
-    let mut prev = rgba.to_vec();
-    while w > 1 || h > 1 {
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut next = vec![0; (nw * nh * 4) as usize];
-        for y in 0..nh { for x in 0..nw { for c in 0..4 {
-            let mut sum = 0u16;
-            for (dx, dy) in [(0,0), (1,0), (0,1), (1,1)] {
-                sum += prev[(((y*2+dy).min(h-1)*w + (x*2+dx).min(w-1))*4) as usize + c] as u16;
-            }
-            next[((y*nw+x)*4) as usize+c] = ((sum+2)/4) as u8;
-        }}}
-        out.extend_from_slice(&next);
-        prev = next;
-        w = nw; h = nh;
-    }
-    out
-}
-
+/// PBR maps hold linear data: their mips average the stored values (a
+/// gamma-correct colour mip would distort normals and roughness).
 #[test]
 fn pbr_mips_preserve_linear_channels() {
     let px = [0,0,0,0, 255,255,255,255, 0,0,0,0, 255,255,255,255];
-    assert_eq!(&data_mip_chain(2,2,&px)[16..], &[128;4]);
+    assert_eq!(&rustudio_core::texture::data_mip_chain(2,2,&px)[16..], &[128;4]);
 }
 
 /// Cache key for the Atmosphere-baked `PrefilteredEnvTexture` mips of `sky_tex`.
@@ -8653,68 +9006,66 @@ fn prefilter_env_mips(base_raw: &[u8], base_size: u32, atmos: Option<&Globals>) 
     for (i, lin) in src[0].1.iter().enumerate() {
         out[0].1[i * 4..i * 4 + 4].copy_from_slice(&encode_px(*lin));
     }
-    // Mips 1..levels: GGX-prefiltered in parallel across the 6 faces.
-    let face_mips: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..6)
-            .map(|f| {
-                let fetch = &fetch;
-                let encode_px = &encode_px;
-                scope.spawn(move || {
-                    let mut per_level = Vec::with_capacity(levels - 1);
-                    for l in 1..levels {
-                        let w = (base_size >> l).max(1) as usize;
-                        let rough = (l as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-                        let a = rough * rough;
-                        let a2 = a * a;
-                        let mut bytes = vec![255u8; w * w * 4];
-                        for ty in 0..w {
-                            for tx in 0..w {
-                                let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                                let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                                let tx_ = up.cross(n).normalize();
-                                let ty_ = n.cross(tx_);
-                                let mut acc = [0f32; 3];
-                                let mut wsum = 0f32;
-                                for i in 0..n_samples {
-                                    let u = (i as f32 + 0.5) / n_samples as f32;
-                                    let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                                    let phi = 2.0 * std::f32::consts::PI * v;
-                                    let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                                    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                                    let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                                    let lv = h * (2.0 * cos_t) - n;
-                                    let nl = n.dot(lv);
-                                    if nl <= 0.0 {
-                                        continue;
-                                    }
-                                    let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                                    let d = a2 / (std::f32::consts::PI * dd * dd);
-                                    let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                                    let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                                    let m0 = mip.floor() as usize;
-                                    let t = mip - m0 as f32;
-                                    let c0 = fetch(m0, lv);
-                                    let c1 = fetch(m0 + 1, lv);
-                                    for ch in 0..3 {
-                                        acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                                    }
-                                    wsum += nl;
-                                }
-                                let inv = 1.0 / wsum.max(1e-6);
-                                let p = (ty * w + tx) * 4;
-                                bytes[p..p + 4].copy_from_slice(&encode_px(
-                                    [acc[0] * inv, acc[1] * inv, acc[2] * inv],
-                                ));
-                            }
+    // Mips 1..levels: GGX-prefiltered across the 6 faces (parallel on native, sequential on wasm32).
+    let filter_face = |f: usize| -> Vec<Vec<u8>> {
+        let mut per_level = Vec::with_capacity(levels - 1);
+        for l in 1..levels {
+            let w = (base_size >> l).max(1) as usize;
+            let rough = (l as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
+            let a = rough * rough;
+            let a2 = a * a;
+            let mut bytes = vec![255u8; w * w * 4];
+            for ty in 0..w {
+                for tx in 0..w {
+                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
+                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+                    let tx_ = up.cross(n).normalize();
+                    let ty_ = n.cross(tx_);
+                    let mut acc = [0f32; 3];
+                    let mut wsum = 0f32;
+                    for i in 0..n_samples {
+                        let u = (i as f32 + 0.5) / n_samples as f32;
+                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
+                        let phi = 2.0 * std::f32::consts::PI * v;
+                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
+                        let lv = h * (2.0 * cos_t) - n;
+                        let nl = n.dot(lv);
+                        if nl <= 0.0 {
+                            continue;
                         }
-                        per_level.push(bytes);
+                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
+                        let d = a2 / (std::f32::consts::PI * dd * dd);
+                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
+                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
+                        let m0 = mip.floor() as usize;
+                        let t = mip - m0 as f32;
+                        let c0 = fetch(m0, lv);
+                        let c1 = fetch(m0 + 1, lv);
+                        for ch in 0..3 {
+                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
+                        }
+                        wsum += nl;
                     }
-                    per_level
-                })
-            })
-            .collect();
+                    let inv = 1.0 / wsum.max(1e-6);
+                    let p = (ty * w + tx) * 4;
+                    bytes[p..p + 4].copy_from_slice(&encode_px(
+                        [acc[0] * inv, acc[1] * inv, acc[2] * inv],
+                    ));
+                }
+            }
+            per_level.push(bytes);
+        }
+        per_level
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let face_mips: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..6).map(|f| scope.spawn(move || filter_face(f))).collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    #[cfg(target_arch = "wasm32")]
+    let face_mips: Vec<Vec<Vec<u8>>> = (0..6).map(filter_face).collect();
     for l in 1..levels {
         let w = out[l].0 as usize;
         let face_bytes = w * w * 4;
@@ -8790,65 +9141,68 @@ fn ggx_prefilter_cube(size: u32, data: &mut [u8]) {
     let n_samples = m::ENV_PREFILTER_SAMPLES;
     let base_w = src[0].0 as f32;
     let texel_sa = 4.0 * std::f32::consts::PI / (6.0 * base_w * base_w);
-    // One thread per face: each writes only its own face's levels.
-    std::thread::scope(|scope| {
-        for (f, face) in data.chunks_mut(face_len).enumerate() {
-            let fetch = &fetch;
-            let to_srgb = &to_srgb;
-            let level_off = &level_off;
-            scope.spawn(move || {
-                for l in base + 1..levels {
-                    let w = (size >> l).max(1) as usize;
-                    let rough = ((l - base) as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
-                    let a = rough * rough;
-                    let a2 = a * a;
-                    let o = level_off(l);
-                    for ty in 0..w {
-                        for tx in 0..w {
-                            let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
-                            let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
-                            let tx_ = up.cross(n).normalize();
-                            let ty_ = n.cross(tx_);
-                            let mut acc = [0f32; 3];
-                            let mut wsum = 0f32;
-                            for i in 0..n_samples {
-                                // Hammersley point → GGX half vector.
-                                let u = (i as f32 + 0.5) / n_samples as f32;
-                                let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
-                                let phi = 2.0 * std::f32::consts::PI * v;
-                                let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
-                                let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                                let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
-                                let lv = h * (2.0 * cos_t) - n;
-                                let nl = n.dot(lv);
-                                if nl <= 0.0 {
-                                    continue;
-                                }
-                                // pdf (N = V) = D / 4; the source mip whose
-                                // texel covers this sample's solid angle.
-                                let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
-                                let d = a2 / (std::f32::consts::PI * dd * dd);
-                                let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
-                                let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
-                                let m0 = mip.floor() as usize;
-                                let t = mip - m0 as f32;
-                                let c0 = fetch(m0, lv);
-                                let c1 = fetch(m0 + 1, lv);
-                                for ch in 0..3 {
-                                    acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
-                                }
-                                wsum += nl;
-                            }
-                            let p = o + (ty * w + tx) * 4;
-                            for ch in 0..3 {
-                                face[p + ch] = to_srgb(acc[ch] / wsum.max(1e-6));
-                            }
+    // One thread per face on native, sequential on wasm32.
+    let fill_face = |f: usize, face: &mut [u8]| {
+        for l in base + 1..levels {
+            let w = (size >> l).max(1) as usize;
+            let rough = ((l - base) as f32 / m::ENV_SPEC_MIP_PER_ROUGHNESS).min(1.0);
+            let a = rough * rough;
+            let a2 = a * a;
+            let o = level_off(l);
+            for ty in 0..w {
+                for tx in 0..w {
+                    let n = cube_face_dir(f, (tx as f32 + 0.5) / w as f32, (ty as f32 + 0.5) / w as f32);
+                    let up = if n.z.abs() < 0.999 { Vec3::Z } else { Vec3::X };
+                    let tx_ = up.cross(n).normalize();
+                    let ty_ = n.cross(tx_);
+                    let mut acc = [0f32; 3];
+                    let mut wsum = 0f32;
+                    for i in 0..n_samples {
+                        // Hammersley point → GGX half vector.
+                        let u = (i as f32 + 0.5) / n_samples as f32;
+                        let v = (i as u32).reverse_bits() as f32 / 4294967296.0;
+                        let phi = 2.0 * std::f32::consts::PI * v;
+                        let cos_t = ((1.0 - u) / (1.0 + (a2 - 1.0) * u)).sqrt();
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        let h = tx_ * (sin_t * phi.cos()) + ty_ * (sin_t * phi.sin()) + n * cos_t;
+                        let lv = h * (2.0 * cos_t) - n;
+                        let nl = n.dot(lv);
+                        if nl <= 0.0 {
+                            continue;
                         }
+                        // pdf (N = V) = D / 4; the source mip whose
+                        // texel covers this sample's solid angle.
+                        let dd = cos_t * cos_t * (a2 - 1.0) + 1.0;
+                        let d = a2 / (std::f32::consts::PI * dd * dd);
+                        let sample_sa = 1.0 / (n_samples as f32 * d * 0.25 + 1e-4);
+                        let mip = (0.5 * (sample_sa / texel_sa).log2() + 1.0).max(0.0);
+                        let m0 = mip.floor() as usize;
+                        let t = mip - m0 as f32;
+                        let c0 = fetch(m0, lv);
+                        let c1 = fetch(m0 + 1, lv);
+                        for ch in 0..3 {
+                            acc[ch] += (c0[ch] * (1.0 - t) + c1[ch] * t) * nl;
+                        }
+                        wsum += nl;
+                    }
+                    let p = o + (ty * w + tx) * 4;
+                    for ch in 0..3 {
+                        face[p + ch] = to_srgb(acc[ch] / wsum.max(1e-6));
                     }
                 }
-            });
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::scope(|scope| {
+        for (f, face) in data.chunks_mut(face_len).enumerate() {
+            scope.spawn(move || fill_face(f, face));
         }
     });
+    #[cfg(target_arch = "wasm32")]
+    for (f, face) in data.chunks_mut(face_len).enumerate() {
+        fill_face(f, face);
+    }
 }
 
 /// A unit direction's cube face (wgpu order +X, −X, +Y, −Y, +Z, −Z) and its

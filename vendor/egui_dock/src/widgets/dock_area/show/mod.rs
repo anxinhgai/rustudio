@@ -71,13 +71,15 @@ impl<Tab> DockArea<'_, Tab> {
 
         if ui.input(|i| i.pointer.primary_released()) {
             if let Some((surface, origin, pointer_origin)) = state.floating_drag
-                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+                && let Some(pointer) = ui.ctx().pointer_interact_pos().or(state.last_hover_pos)
                 && self.dock_state.is_surface_valid(surface)
                 && let Some(window) = self.dock_state.get_window_state_mut(surface)
             {
                 window.set_position(origin + (pointer - pointer_origin));
             }
             state.reset_drag();
+        } else if state.floating_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            state.floating_drag = None;
         }
 
         let style = self.style.as_ref().unwrap();

@@ -32,22 +32,31 @@ rustc-hash = "2"
 # EditableImage / EditableMesh texel and mesh reads, media_misc's image decode.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 flate2 = "1"
-# services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
-ureq = "3"
-# HttpService:CreateWebStreamClient (WebSocket type).
-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-zstd = "0.13"
 sha2 = "0.10"
 sha1 = "0.10"
 md-5 = "0.10"
 blake2 = "0.10"
 blake3 = "1"
 chrono = { version = "0.4.35", default-features = false, features = ["clock"] }
+zstd = "0.13"
+# geometry_ops' convex hull (rapier's parry).
+rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
+ureq = "3"
+# HttpService:CreateWebStreamClient (WebSocket type).
+tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # audio / audio_capture / audio_dsp.
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
-# geometry_ops' convex hull (rapier's parry).
-rapier3d = { version = "0.36", features = ["parallel", "profiler"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+chrono = { version = "0.4.35", default-features = false, features = ["clock", "wasmbind"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Headers", "RequestInit", "Response", "Window"] }
 
 [dev-dependencies]
 rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
@@ -55,5 +64,5 @@ rustudio-physics = { path = "../rustudio-physics", features = ["test-support"] }
 # iOS: the interpreter only. Luau's native code generator needs Mach-O/JIT
 # C++ glue and the dynamic-codesigning entitlement; scripts keep their full
 # Luau semantics, with --!native treated as a hint.
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(all(not(target_os = "ios"), not(target_arch = "wasm32")))'.dependencies]
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }

@@ -1,4 +1,4 @@
-//! Native Animation Editor integrated into RusTudio's dockable panel system
+//! Native Animation Editor integrated into Rustudio's dockable panel system
 //! and 3D viewport.
 
 pub mod constants;
@@ -11,6 +11,7 @@ pub mod ik;
 pub mod model;
 pub mod ops;
 pub mod playback;
+pub mod publish;
 pub mod reduction;
 pub mod rig;
 pub mod rig_viz;

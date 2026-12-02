@@ -37,11 +37,13 @@ impl Editor {
                 // (cancelled after its file was read: nothing is inserted)
                 Ok(ready) if !self.toolbox.inserts.iter().any(|j| j.job == ready.job && !j.cancel.load(Ordering::Relaxed)) => {
                     self.toolbox.inserts.retain(|j| j.job != ready.job);
+                    self.toolbox.pending_drop_targets.remove(&ready.job);
                     self.toolbox.harness.insert(format!("insert_{}", ready.asset.id), serde_json::json!({"ok": false, "error": "cancelled"}));
                 }
                 Ok(ready) => self.toolbox_ready(ready),
                 Err((job, id, e)) => {
                     self.toolbox.inserts.retain(|j| j.job != job);
+                    self.toolbox.pending_drop_targets.remove(&job);
                     let msg = format!("Toolbox failed to insert asset {id}: {}", e.describe());
                     self.toolbox.harness.insert(format!("insert_{id}"), serde_json::json!({"ok": false, "error": e.describe()}));
                     if e != super::api::Failure::Cancelled {
@@ -169,7 +171,10 @@ impl Editor {
 
     /// The UI thread part of an insert: placement and one undo step.
     pub fn toolbox_apply(&mut self, ready: Ready, tool_parent: Option<Ref>) {
-        let Ready { job, asset, kind, target, prepared } = ready;
+        let Ready { job, asset, kind, mut target, prepared } = ready;
+        if let Some(updated) = self.toolbox.pending_drop_targets.remove(&job) {
+            target = updated;
+        }
         self.toolbox.inserts.retain(|j| j.job != job);
         let label = insert::waypoint(asset.id, kind);
         let id = asset.id;
@@ -783,6 +788,38 @@ impl Editor {
         }
     }
 
+    /// Best pointer position for Toolbox drag/drop checks: falls back from
+    /// `pointer_interact_pos` to `pointer_hover_pos` and `latest_pos` so
+    /// release frames never lose the drop coordinate.
+    fn toolbox_pointer_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
+        ctx.pointer_interact_pos()
+            .or_else(|| ctx.pointer_hover_pos())
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+    }
+
+    /// True when `p` lies inside the 3D view and is not covered by a floating
+    /// panel or popup stacked above the viewport layer.
+    fn toolbox_pointer_over_viewport(ui: &egui::Ui, rect: egui::Rect, p: egui::Pos2) -> bool {
+        if !rect.contains(p) {
+            return false;
+        }
+        ui.ctx()
+            .layer_id_at(p)
+            .is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
+    }
+
+    fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
+        let ray = self.game.cam.ray(rect, p);
+        let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
+        let part = self.pick(rect, p, true);
+        let face = part.and_then(|r| {
+            let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
+            let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
+            Some(insert::face_of(&xf, size, hit?))
+        });
+        Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }
+    }
+
     /// The 3D view's drop target for Toolbox cards (call after the view
     /// drew, with its rect and response).
     pub fn toolbox_viewport_drop(&mut self, ui: &egui::Ui, rect: egui::Rect, resp: &egui::Response) {
@@ -790,25 +827,22 @@ impl Editor {
             return;
         }
         let Some(payload) = egui::DragAndDrop::payload::<ToolboxDrag>(ui.ctx()) else { return };
-        let Some(p) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) else { return };
-        let ray = self.game.cam.ray(rect, p);
-        let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
-        let part = self.pick(rect, p, true);
+        let Some(p) = Self::toolbox_pointer_pos(ui.ctx())
+            .filter(|p| Self::toolbox_pointer_over_viewport(ui, rect, *p))
+        else {
+            return;
+        };
         // Preview: a marker at the drop point (and the face for decals).
         let painter = ui.painter_at(rect);
         painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::SELECT));
         if let Some(a) = self.toolbox.asset(payload.0) {
             painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, &a.name, egui::FontId::proportional(12.0), rustudio_engine::theme::TEXT);
         }
-        let released = ui.ctx().input(|i| i.pointer.any_released());
+        let released = ui.ctx().input(|i| i.pointer.any_released() || !i.pointer.primary_down());
         if released || resp.dnd_release_payload::<ToolboxDrag>().is_some() {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            let face = part.and_then(|r| {
-                let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
-                let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
-                Some(insert::face_of(&xf, size, hit?))
-            });
-            self.toolbox_insert(payload.0, Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face });
+            let target = self.toolbox_drop_target(rect, p);
+            self.toolbox_insert(payload.0, target);
         }
     }
 }
@@ -837,8 +871,8 @@ impl Editor {
     fn toolbox_drag_in(&mut self, ui: &egui::Ui, rect: egui::Rect) -> bool {
         let ctx = ui.ctx();
         let payload = egui::DragAndDrop::payload::<ToolboxDrag>(ctx).map(|p| p.0);
-        let pointer = ctx.pointer_hover_pos();
-        let inside = pointer.is_some_and(|p| rect.contains(p));
+        let pointer = Self::toolbox_pointer_pos(ctx);
+        let inside = pointer.is_some_and(|p| Self::toolbox_pointer_over_viewport(ui, rect, p));
         let released = ctx.input(|i| i.pointer.any_released()) || !ctx.input(|i| i.pointer.primary_down());
         let Some(d) = self.toolbox.drag_in.clone() else {
             // Starts when a card enters the view.
@@ -848,15 +882,8 @@ impl Editor {
             }
             let builtin = self.plugins.active_plugin().is_none();
             let p = pointer.unwrap_or(rect.center());
-            let ray = self.game.cam.ray(rect, p);
-            let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
-            let part = self.pick(rect, p, true);
-            let face = part.and_then(|r| {
-                let xf = rustudio_render::scene::xform_of(&self.game.doc, r)?;
-                let size = rustudio_render::scene::vec3_of(self.game.doc.prop(r, "Size"))?;
-                Some(insert::face_of(&xf, size, hit?))
-            });
-            let Some(job) = self.toolbox_insert(id, Target::Drop { at: hit, ray_origin: ray.origin, ray_dir: ray.dir, part, face }) else { return false };
+            let target = self.toolbox_drop_target(rect, p);
+            let Some(job) = self.toolbox_insert(id, target) else { return false };
             self.toolbox.drag_in = Some(insert::DragIn {
                 id,
                 job: Some(job),
@@ -867,15 +894,39 @@ impl Editor {
                 moved: Vec::new(),
                 face: None,
                 at: None,
+                last_target: Some(target),
             });
             self.toolbox.harness.insert("drag_in".into(), serde_json::json!({"id": id, "builtin": builtin}));
             ctx.request_repaint();
             return true;
         };
+        // If a confirmation dialog (scripts warning / Tool home) opened for
+        // this drag's insert job, hand off cleanly to the dialog instead of
+        // cancelling when the cursor moves toward its buttons.
+        if let Some(job) = d.job {
+            let asked = matches!(
+                &self.toolbox.ask,
+                Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job
+            );
+            if asked {
+                if let Some(target) = pointer
+                    .filter(|p| rect.contains(*p))
+                    .map(|p| self.toolbox_drop_target(rect, p))
+                    .or(d.last_target)
+                {
+                    self.toolbox.pending_drop_targets.insert(job, target);
+                }
+                if payload == Some(d.id) {
+                    egui::DragAndDrop::clear_payload(ctx);
+                }
+                self.toolbox.drag_in = None;
+                return true;
+            }
+        }
         ctx.request_repaint();
         if payload != Some(d.id) || released {
             // Let go (or the drag was dropped): in the view the insert stays
-            // (a job still loading lands as a plain drop); outside, it goes.
+            // (a job still loading lands at the release point); outside, it goes.
             // (outside the view the panel under the pointer may take it: an
             // Explorer row inserts it there)
             if released && inside && payload == Some(d.id) {
@@ -883,7 +934,13 @@ impl Editor {
             }
             if inside {
                 if let Some(p) = pointer {
+                    if let Some(job) = d.job {
+                        let target = self.toolbox_drop_target(rect, p);
+                        self.toolbox.pending_drop_targets.insert(job, target);
+                    }
                     self.toolbox_dragger_move(rect, p);
+                } else if let (Some(job), Some(target)) = (d.job, d.last_target) {
+                    self.toolbox.pending_drop_targets.insert(job, target);
                 }
                 self.toolbox_dragger_end();
             } else {
@@ -898,6 +955,18 @@ impl Editor {
             return true;
         }
         if let Some(p) = pointer {
+            if d.job.is_some() && d.inserted.is_empty() {
+                let target = self.toolbox_drop_target(rect, p);
+                if let Some(live) = self.toolbox.drag_in.as_mut() {
+                    live.last_target = Some(target);
+                }
+                let painter = ui.painter_at(rect);
+                painter.circle_stroke(p, 10.0, egui::Stroke::new(2.0, rustudio_engine::theme::SELECT));
+                if let Some(a) = self.toolbox.asset(d.id) {
+                    let text = if a.name.is_empty() { format!("Asset {}", d.id) } else { a.name.clone() };
+                    painter.text(p + egui::vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, text, egui::FontId::proportional(12.0), rustudio_engine::theme::TEXT);
+                }
+            }
             self.toolbox_dragger_move(rect, p);
         }
         true
@@ -1045,6 +1114,7 @@ impl Editor {
         if let Some(job) = d.job {
             self.toolbox.cancel_insert(job);
             self.toolbox.inserts.retain(|j| j.job != job);
+            self.toolbox.pending_drop_targets.remove(&job);
             // (its scripts warning or Tool dialog goes too)
             if matches!(&self.toolbox.ask, Some(Ask::Scripts { ready, .. } | Ask::ToolHome { ready }) if ready.job == job) {
                 self.toolbox.ask = None;

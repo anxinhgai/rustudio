@@ -12,7 +12,7 @@ use rustudio_core::doc;
 use crate::rig::{BodyColors, Scales};
 
 /// What a character should look like.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AvatarLook {
     pub user_id: u64,
     pub r15: bool,
@@ -37,9 +37,13 @@ pub struct AvatarLook {
     /// Accessory models (.rbxm bytes).
     pub accessories: Vec<Vec<u8>>,
     /// Body part packages (Torso / arms / legs: .rbxm bytes with R6
-    /// CharacterMeshes and R15 MeshParts) and the head (a SpecialMesh).
+    /// CharacterMeshes and R15 MeshParts).
     pub body_parts: Vec<Vec<u8>>,
-    pub head: Option<Vec<u8>>,
+    /// The head package in each form a rig takes, since the rig Play builds
+    /// follows the place, not the avatar's own type: the asset itself (R6:
+    /// a SpecialMesh) and its `avatar_meshpart_head` form (R15: a Head
+    /// MeshPart). Each rig picks the form it can wear.
+    pub head: Vec<Vec<u8>>,
     /// Animation packages (Enum.AssetType name such as "IdleAnimation",
     /// asset id, .rbxm bytes): an `R15Anim` folder of StringValues named
     /// like the Animate script's slots (idle, walk, run, jump, fall, climb,
@@ -51,12 +55,13 @@ pub struct AvatarLook {
     pub skipped: Vec<String>,
 }
 
-/// A content property, under its classic name or the newer `…Content` name
-/// files are migrated to (e.g. ShirtTemplate → ShirtTemplateContent).
+/// A content property, under its classic name or the newer `…Content` twin
+/// files are migrated to (e.g. ShirtTemplate → ShirtTemplateContent,
+/// ShirtGraphic's Graphic → TextureContent).
 fn content_of(dom: &WeakDom, class: &str, prop: &str) -> Option<String> {
     let i = dom.descendants().find(|i| i.class == class)?;
-    [prop.to_string(), format!("{prop}Content")]
-        .iter()
+    std::iter::once(prop)
+        .chain(doc::content_twin(prop))
         .find_map(|name| match i.properties.get(&ustr(name)) {
             Some(Variant::ContentId(c)) => Some(c.as_str().to_string()),
             Some(Variant::Content(c)) => c.as_uri().map(str::to_string),
@@ -71,7 +76,7 @@ fn decode_model(bytes: &[u8]) -> Result<WeakDom, String> {
 }
 
 /// Enum.AssetType name for an id (from the bundled reflection database).
-fn asset_type_name(info_name: &str, id: u32) -> String {
+pub(crate) fn asset_type_name(info_name: &str, id: u32) -> String {
     if !info_name.is_empty() {
         return info_name.to_string();
     }
@@ -130,6 +135,13 @@ pub fn is_animation_pack(kind: &str) -> bool {
 /// Fetches and resolves the signed-in person's avatar (runs on a worker
 /// thread): the session's own description, avatar.roblox.com/v1/avatar.
 pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<AvatarLook, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, log);
+        return Err("signed out".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     // As Studio does (sub_Studio): the avatar-fetch description for this
     // place, whose resolvedAvatarType is the rig Roblox resolved. A local
     // file has no place id, so place 0. Falls back to the session's own
@@ -165,6 +177,192 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
         ));
     }
     Ok(look)
+    }
+}
+
+/// Async avatar loader for `wasm32`: fetches the signed-in user's avatar
+/// description (`avatar-fetch` with fallback to `v1/avatar`) and all worn
+/// items via the same-origin Roblox proxy.
+#[cfg(target_arch = "wasm32")]
+pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>), String> {
+    let mut logs = Vec::new();
+    let (user_id, session, client_copy) = {
+        let guard = client.lock().map_err(|_| "account busy".to_string())?;
+        let c = guard.as_ref().ok_or("signed out")?;
+        let copy = rustudio_account::Client {
+            config: c.config.clone(),
+            session: c.session.downloader(),
+            source: c.source,
+        };
+        (c.user_id(), c.session.downloader(), copy)
+    };
+    let fetch_url = rustudio_account::avatar::avatar_fetch_url(0, user_id);
+    let fetched = match session.get_text_async(&fetch_url).await {
+        Ok((200, text)) => serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .filter(|v| v.get("resolvedAvatarType").is_some()),
+        _ => None,
+    };
+    let json = match fetched {
+        Some(v) => v,
+        None => client_copy
+            .avatar_json_async()
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    let info = info_from_json(user_id, &json);
+    logs.push(format!(
+        "Avatar of user {user_id}: {} with {} worn items",
+        if info.r15 { "R15" } else { "R6" },
+        info.assets.len()
+    ));
+    let c = info.colors;
+    let mut look = AvatarLook {
+        user_id,
+        r15: info.r15,
+        colors: BodyColors {
+            head: c[0],
+            torso: c[1],
+            left_arm: c[2],
+            right_arm: c[3],
+            left_leg: c[4],
+            right_leg: c[5],
+        },
+        scales: Scales {
+            height: info.height,
+            width: info.width,
+            depth: info.depth,
+            head: info.head,
+            body_type: info.body_type,
+            proportion: info.proportion,
+        },
+        proportion: info.proportion,
+        body_type: info.body_type,
+        shirt: None,
+        pants: None,
+        tshirt: None,
+        face: None,
+        shirt_id: None,
+        pants_id: None,
+        tshirt_id: None,
+        face_id: None,
+        head_id: None,
+        body_part_ids: Vec::new(),
+        accessory_ids: Vec::new(),
+        accessories: Vec::new(),
+        body_parts: Vec::new(),
+        head: Vec::new(),
+        animations: Vec::new(),
+        emotes: emotes_of(&json),
+        skipped: Vec::new(),
+    };
+    for a in &info.assets {
+        let kind = asset_type_name(&a.type_name, a.type_id);
+        let wanted = matches!(
+            kind.as_str(),
+            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
+        ) || is_body_part(&kind)
+            || kind.ends_with("Accessory")
+            || is_animation_pack(&kind);
+        if !wanted {
+            look.skipped.push(format!("{} ({kind})", a.name));
+            continue;
+        }
+        let bytes = match session.download_asset_async(a.id, None).await {
+            Ok(b) => b,
+            Err(_) => match rustudio_account::api::public_asset_async(a.id).await {
+                Ok(b) => b,
+                Err(e) => {
+                    logs.push(format!("Avatar item {} ({kind}) not downloaded: {e}", a.name));
+                    continue;
+                }
+            },
+        };
+        let dom = match decode_model(&bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                logs.push(format!("Avatar item {} ({kind}) could not be read: {e}", a.name));
+                continue;
+            }
+        };
+        match kind.as_str() {
+            "Shirt" => {
+                look.shirt = content_of(&dom, "Shirt", "ShirtTemplate");
+                look.shirt_id = Some(a.id);
+            }
+            "Pants" => {
+                look.pants = content_of(&dom, "Pants", "PantsTemplate");
+                look.pants_id = Some(a.id);
+            }
+            "TShirt" => {
+                look.tshirt = content_of(&dom, "ShirtGraphic", "Graphic");
+                look.tshirt_id = Some(a.id);
+            }
+            "Face" => {
+                look.face = content_of(&dom, "Decal", "Texture");
+                look.face_id = Some(a.id);
+            }
+            "Head" | "DynamicHead" => {
+                if let Some(mp) = meshpart_head_async(&session, a.id).await {
+                    look.head.push(mp);
+                }
+                look.head.push(bytes);
+                look.head_id = Some(a.id);
+            }
+            k if is_body_part(k) => {
+                look.body_parts.push(bytes);
+                look.body_part_ids.push((kind.clone(), a.id));
+            }
+            k if is_animation_pack(k) => look.animations.push((kind.clone(), a.id, bytes)),
+            _ => {
+                look.accessories.push(bytes);
+                look.accessory_ids.push((kind.clone(), a.id));
+            }
+        }
+    }
+    if !look.emotes.is_empty() {
+        logs.push(format!(
+            "Emotes: {}",
+            look.emotes.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok((look, logs))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn meshpart_head_async(
+    session: &rustudio_account::Session,
+    id: u64,
+) -> Option<Vec<u8>> {
+    let body = serde_json::json!([{
+        "assetId": id,
+        "requestId": "0",
+        "assetFormat": "avatar_meshpart_head"
+    }]);
+    let (200, text) = session
+        .post_json_async("https://assetdelivery.roblox.com/v1/assets/batch", &body)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let loc = v.pointer("/0/location")?.as_str()?;
+    let r = rustudio_account::web::web_http::rbx_fetch("GET", loc, None, None, None, None)
+        .await
+        .ok()?;
+    if r.status != 200 || r.bytes.is_empty() {
+        return None;
+    }
+    let mut bytes = r.bytes;
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut out = Vec::new();
+        if flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out).is_ok() {
+            bytes = out;
+        }
+    }
+    decode_model(&bytes).ok().map(|_| bytes)
 }
 
 /// Equipped emotes from an avatar reply's `emotes`
@@ -217,6 +415,13 @@ pub fn look_from_info(
     info: &AvatarInfo,
     log: &mut dyn FnMut(String),
 ) -> Result<AvatarLook, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, user_id, info, log);
+        return Err("signed out".to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let c = info.colors;
     let mut look = AvatarLook {
         user_id,
@@ -252,7 +457,7 @@ pub fn look_from_info(
         accessory_ids: Vec::new(),
         accessories: Vec::new(),
         body_parts: Vec::new(),
-        head: None,
+        head: Vec::new(),
         animations: Vec::new(),
         emotes: Vec::new(),
         skipped: Vec::new(),
@@ -314,7 +519,8 @@ pub fn look_from_info(
                 look.face_id = Some(a.id);
             }
             "Head" | "DynamicHead" => {
-                look.head = Some(head_for_rig(client, a.id, look.r15, bytes));
+                look.head.extend(meshpart_head(client, a.id));
+                look.head.push(bytes);
                 look.head_id = Some(a.id);
             }
             k if is_body_part(k) => {
@@ -332,6 +538,7 @@ pub fn look_from_info(
         log(format!("Not shown yet: {}", look.skipped.join(", ")));
     }
     Ok(look)
+    }
 }
 
 /// Puts a look's clothing, face and accessories on a character model.
@@ -682,15 +889,29 @@ fn child_named(doc: &doc::Document, parent: Ref, name: &str) -> Option<Ref> {
 /// back as a MeshPart handle, as in Studio's CreateHumanoidModelFromDescription),
 /// asked anonymously and cached; None when that form isn't served.
 pub fn meshpart_accessory(id: u64) -> Option<Vec<u8>> {
+    asset_in_format(id, "avatar_meshpart_accessory")
+}
+
+/// An asset in one of asset delivery's `assetFormat`s
+/// (`avatar_meshpart_accessory`, `avatar_meshpart_head`), asked anonymously
+/// and cached as `assets/{id}_{format}.bin`; None when that form isn't served.
+pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (id, format);
+        return None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     use std::io::Read;
-    let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_avatar_meshpart_accessory.bin"));
+    let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_{format}.bin"));
     if let Ok(b) = std::fs::read(&cache) {
         if !b.is_empty() {
             return Some(b);
         }
     }
     let agent = rustudio_account::api::agent();
-    let body = format!("[{{\"assetId\":{id},\"requestId\":\"0\",\"assetFormat\":\"avatar_meshpart_accessory\"}}]");
+    let body = serde_json::json!([{ "assetId": id, "requestId": "0", "assetFormat": format }]).to_string();
     let mut r = agent
         .post("https://assetdelivery.roblox.com/v1/assets/batch")
         .header("Content-Type", "application/json")
@@ -713,22 +934,26 @@ pub fn meshpart_accessory(id: u64) -> Option<Vec<u8>> {
     }
     let _ = std::fs::write(&cache, &bytes);
     Some(bytes)
+    }
 }
 
-/// The head package for the avatar's rig. A head asset as served plainly is
-/// its legacy R6 form (a SpecialMesh, "NoFace" on a dynamic head); R15
-/// characters wear its MeshPart head, which asset delivery hands out for
-/// `assetFormat: avatar_meshpart_head` (as Studio's avatar loader asks):
-/// a MeshPart "Head" with its mesh, texture, FaceControls and cage. Falls
-/// back to the legacy bytes when that form isn't available.
-fn head_for_rig(client: &SharedClient, id: u64, r15: bool, legacy: Vec<u8>) -> Vec<u8> {
-    if !r15 {
-        return legacy;
+/// A head asset's R15 form. Served plainly, a head asset is its legacy R6
+/// form (a SpecialMesh, "NoFace" on a dynamic head); R15 characters wear
+/// its MeshPart head, which asset delivery hands out for `assetFormat:
+/// avatar_meshpart_head` (as Studio's avatar loader asks): a MeshPart
+/// "Head" with its mesh, texture, FaceControls and cage. Disk-cached.
+fn meshpart_head(client: &SharedClient, id: u64) -> Option<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (client, id);
+        return None;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_avatar_meshpart_head.bin"));
     if let Ok(b) = std::fs::read(&cache) {
         if !b.is_empty() {
-            return b;
+            return Some(b);
         }
     }
     let fetched = (|| {
@@ -752,16 +977,12 @@ fn head_for_rig(client: &SharedClient, id: u64, r15: bool, legacy: Vec<u8>) -> V
         let loc = v.pointer("/0/location")?.as_str()?.to_string();
         let (status, bytes) = s.fetch_bytes(&loc, false).ok()?;
         (status == 200 && decode_model(&bytes).is_ok()).then_some(bytes)
-    })();
-    match fetched {
-        Some(b) => {
-            if let Some(dir) = cache.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(&cache, &b);
-            b
-        }
-        None => legacy,
+    })()?;
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&cache, &fetched);
+    Some(fetched)
     }
 }
 
@@ -776,7 +997,6 @@ fn put_on_r15_head(
     head: Ref,
     look: &AvatarLook,
 ) -> bool {
-    put_on_r15_part(doc, pkg, src, head, look);
     let face_controls: Option<Ref> = pkg.get_by_ref(src).and_then(|i| {
         i.children()
             .iter()
@@ -784,7 +1004,8 @@ fn put_on_r15_head(
             .find(|c| pkg.get_by_ref(*c).is_some_and(|i| i.class == "FaceControls"))
     });
     // The head's own children that give way: the old FaceControls, and a
-    // face decal when the new head has its own face.
+    // default face decal when the new head has its own face. Cleared before
+    // `put_on_r15_part` so a facial Decal carried by the head package survives.
     let old: Vec<Ref> = doc
         .dom
         .get_by_ref(head)
@@ -801,6 +1022,7 @@ fn put_on_r15_head(
     for o in old {
         doc.dom.destroy(o);
     }
+    put_on_r15_part(doc, pkg, src, head, look);
     if let Some(fc) = face_controls {
         pkg.transfer(fc, &mut doc.dom, head);
     }
@@ -813,11 +1035,17 @@ fn put_on_r15_head(
 /// attachments and cage, then the joints are re-seated. True when the head
 /// carries no face of its own (a dynamic head's "NoFace" tag).
 fn put_on_body(doc: &mut doc::Document, model: Ref, look: &AvatarLook) -> bool {
+    put_on_body_packages(doc, model, look.body_parts.iter().chain(look.head.iter()).map(Vec::as_slice), look)
+}
+
+/// `put_on_body` for any packages (.rbxm bytes: body part packages, a head
+/// asset in its plain and `avatar_meshpart_head` forms); `look` gives the R15
+/// parts their scales and proportions.
+pub fn put_on_body_packages<'a>(doc: &mut doc::Document, model: Ref, packages: impl Iterator<Item = &'a [u8]>, look: &AvatarLook) -> bool {
     let r6 = child_named(doc, model, "Torso").is_some();
     let r15 = child_named(doc, model, "UpperTorso").is_some();
     let mut no_face = false;
     let mut changed_r15 = false;
-    let packages = look.body_parts.iter().chain(look.head.iter());
     for bytes in packages {
         let Ok(mut pkg) = decode_model(bytes) else {
             continue;
@@ -1040,6 +1268,26 @@ fn put_on_r15_part(
                 .with_property("Value", Variant::String(scale_type.clone())),
         );
     }
+    // The package's part replaces the old one whole, cage and PBR material
+    // included: a part whose package has no WrapTarget or SurfaceAppearance
+    // keeps neither (Headless Head's avatar_meshpart_head form is a MeshPart
+    // with attachments only, and a new head without SurfaceAppearance must not
+    // inherit the default head's SurfaceAppearance).
+    let old_replaced: Vec<Ref> = doc
+        .dom
+        .get_by_ref(dst)
+        .map(|i| i.children().to_vec())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| {
+            doc.dom
+                .get_by_ref(*c)
+                .is_some_and(|i| i.class == "WrapTarget" || i.class == "SurfaceAppearance")
+        })
+        .collect();
+    for o in old_replaced {
+        doc.dom.destroy(o);
+    }
     for k in kids {
         let Some(ki) = pkg.get_by_ref(k) else { continue };
         match ki.class.as_str() {
@@ -1068,32 +1316,15 @@ fn put_on_r15_part(
                 }
             }
             // The cage layered clothing fits to.
-            "WrapTarget" => {
-                let old: Vec<Ref> = doc
-                    .dom
-                    .get_by_ref(dst)
-                    .map(|i| i.children().to_vec())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "WrapTarget"))
-                    .collect();
-                for o in old {
-                    doc.dom.destroy(o);
-                }
-                pkg.transfer(k, &mut doc.dom, dst);
-            }
+            "WrapTarget" => pkg.transfer(k, &mut doc.dom, dst),
             // PBR material maps (e.g. dynamic head facial textures).
-            "SurfaceAppearance" => {
-                let old: Vec<Ref> = doc
-                    .dom
-                    .get_by_ref(dst)
-                    .map(|i| i.children().to_vec())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "SurfaceAppearance"))
-                    .collect();
-                for o in old {
-                    doc.dom.destroy(o);
+            "SurfaceAppearance" => pkg.transfer(k, &mut doc.dom, dst),
+            // Facial decals carried by head packages.
+            "Decal" => {
+                if let Some(old) = child_named(doc, dst, &ki.name)
+                    .filter(|c| doc.dom.get_by_ref(*c).is_some_and(|i| i.class == "Decal"))
+                {
+                    doc.dom.destroy(old);
                 }
                 pkg.transfer(k, &mut doc.dom, dst);
             }
@@ -1206,7 +1437,7 @@ mod tests {
             accessory_ids: Vec::new(),
             accessories: Vec::new(),
             body_parts: Vec::new(),
-            head: None,
+            head: Vec::new(),
             animations: vec![("IdleAnimation".into(), 5, bytes)],
             emotes: Vec::new(),
             skipped: Vec::new(),
@@ -1221,4 +1452,157 @@ mod tests {
         assert_eq!(names(a1), vec!["Weight"]);
     }
 
+    /// An R6 avatar wearing Headless Head (15093053680) in a place that
+    /// spawns R15: the R15 rig wears the head's MeshPart form, as asset
+    /// delivery's `avatar_meshpart_head` form has it (mesh 6686307858, no
+    /// texture, FaceControls or WrapTarget), not the default dynamic head.
+    #[test]
+    fn an_r15_rig_wears_the_meshpart_head_of_an_r6_avatar() {
+        let encode = |dom: &WeakDom| {
+            let mut b = Vec::new();
+            rbx_binary::to_writer(&mut b, dom, dom.root().children()).unwrap();
+            b
+        };
+        let headless = "rbxassetid://6686307858";
+        let meshpart_form = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("MeshPart")
+                    .with_name("Head")
+                    .with_property("MeshContent", Content::from(headless.to_string()))
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
+                    .with_child(
+                        InstanceBuilder::new("Attachment")
+                            .with_name("FaceFrontAttachment")
+                            .with_property(
+                                "CFrame",
+                                rbx_dom_weak::types::CFrame::new(
+                                    rbx_dom_weak::types::Vector3::new(0.0, 0.0, -0.6),
+                                    rbx_dom_weak::types::Matrix3::identity(),
+                                ),
+                            ),
+                    ),
+            ),
+        );
+        let legacy_form = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("SpecialMesh")
+                    .with_name("Mesh")
+                    .with_property("MeshId", ContentId::from("http://www.roblox.com/asset/?id=134079402")),
+            ),
+        );
+        let mut d = doc::Document::empty();
+        let root = d.dom.root_ref();
+        let ch = d.dom.insert(root, InstanceBuilder::new("Model").with_name("Player"));
+        d.dom.insert(ch, InstanceBuilder::new("MeshPart").with_name("UpperTorso"));
+        let head = d.dom.insert(
+            ch,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("MeshId", ContentId::from("rbxassetid://123480233606534"))
+                .with_property("TextureID", ContentId::from("rbxassetid://111092388570647"))
+                .with_child(InstanceBuilder::new("FaceControls").with_name("FaceControls"))
+                .with_child(InstanceBuilder::new("WrapTarget").with_name("HeadWrapTarget"))
+                .with_child(InstanceBuilder::new("Attachment").with_name("FaceFrontAttachment")),
+        );
+        let look = AvatarLook {
+            user_id: 1,
+            r15: false,
+            colors: BodyColors::default(),
+            scales: Scales::default(),
+            proportion: 0.0,
+            body_type: 0.0,
+            shirt: None,
+            pants: None,
+            tshirt: None,
+            face: None,
+            shirt_id: None,
+            pants_id: None,
+            tshirt_id: None,
+            face_id: None,
+            head_id: Some(15093053680),
+            body_part_ids: Vec::new(),
+            accessory_ids: Vec::new(),
+            accessories: Vec::new(),
+            body_parts: Vec::new(),
+            head: vec![encode(&meshpart_form), encode(&legacy_form)],
+            animations: Vec::new(),
+            emotes: Vec::new(),
+            skipped: Vec::new(),
+        };
+        assert!(!put_on_body(&mut d, ch, &look), "Headless Head brings no face of its own");
+        let h = d.dom.get_by_ref(head).unwrap();
+        assert!(
+            matches!(h.properties.get(&ustr("MeshContent")), Some(Variant::Content(c)) if c.as_uri() == Some(headless))
+        );
+        assert!(h.properties.get(&ustr("MeshId")).is_none());
+        assert!(h.properties.get(&ustr("TextureID")).is_none());
+        let kids: Vec<String> = h.children().iter().map(|c| d.dom.get_by_ref(*c).unwrap().class.to_string()).collect();
+        assert_eq!(kids, vec!["Attachment"], "no FaceControls, WrapTarget or SpecialMesh left on the head");
+    }
+
+    #[test]
+    fn dynamic_head_transfers_facial_decal_and_clears_old_surface_appearance() {
+        let encode = |dom: &WeakDom| {
+            let mut b = Vec::new();
+            rbx_binary::to_writer(&mut b, dom, dom.root().children()).unwrap();
+            b
+        };
+        let pkg = WeakDom::new(
+            InstanceBuilder::new("DataModel").with_child(
+                InstanceBuilder::new("MeshPart")
+                    .with_name("Head")
+                    .with_property("MeshId", ContentId::from("rbxassetid://9001"))
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(1.0, 1.0, 1.0))
+                    .with_child(InstanceBuilder::new("FaceControls").with_name("FaceControls"))
+                    .with_child(
+                        InstanceBuilder::new("Decal")
+                            .with_name("face")
+                            .with_property("Texture", ContentId::from("rbxassetid://9002"))
+                            .with_property("Face", Enum::from_u32(5)),
+                    ),
+            ),
+        );
+        let mut d = doc::Document::empty();
+        let root = d.dom.root_ref();
+        let ch = d.dom.insert(root, InstanceBuilder::new("Model").with_name("Player"));
+        d.dom.insert(ch, InstanceBuilder::new("MeshPart").with_name("UpperTorso"));
+        let head = d.dom.insert(
+            ch,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_child(
+                    InstanceBuilder::new("SurfaceAppearance")
+                        .with_name("SurfaceAppearance")
+                        .with_property("ColorMap", ContentId::from("rbxassetid://1111")),
+                )
+                .with_child(
+                    InstanceBuilder::new("Decal")
+                        .with_name("face")
+                        .with_property("Texture", ContentId::from("rbxassetid://2222")),
+                ),
+        );
+        let look = AvatarLook {
+            r15: true,
+            head: vec![encode(&pkg)],
+            ..Default::default()
+        };
+        assert!(put_on_body(&mut d, ch, &look));
+        let h = d.dom.get_by_ref(head).unwrap();
+        let classes: Vec<String> = h
+            .children()
+            .iter()
+            .map(|c| d.dom.get_by_ref(*c).unwrap().class.to_string())
+            .collect();
+        assert!(!classes.contains(&"SurfaceAppearance".to_string()), "old SurfaceAppearance must be removed");
+        assert!(classes.contains(&"FaceControls".to_string()));
+        let decal_ref = h
+            .children()
+            .iter()
+            .copied()
+            .find(|c| d.dom.get_by_ref(*c).is_some_and(|i| i.class == "Decal"))
+            .expect("package facial Decal must be transferred");
+        let decal_tex = doc::content_string(d.prop(decal_ref, "Texture"))
+            .or_else(|| doc::content_string(d.prop(decal_ref, "TextureContent")));
+        assert_eq!(decal_tex.as_deref(), Some("rbxassetid://9002"));
+    }
 }

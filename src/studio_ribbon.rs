@@ -13,6 +13,35 @@ pub(crate) const DRAGGER_MENU_ID: &str = "dragger_menu";
 /// Model > Constraint drop-down's popup id (the `constraint_menu` action opens it).
 pub(crate) const CONSTRAINT_MENU_ID: &str = "constraint_menu";
 
+/// Model > Constraint's native menu, in Studio's order: two 10-row columns,
+/// `(class, label)`. Weld is its own ribbon button; `rustudio_core::constraint`
+/// handles 1-attachment, 2-part (`NoCollisionConstraint`), and 2-attachment
+/// insertion from the current selection.
+const CONSTRAINT_MENU_LEFT: &[(&str, &str)] = &[
+    ("AlignPosition", "Align Position"),
+    ("AlignOrientation", "Align Orientation"),
+    ("AngularVelocity", "Angular Velocity"),
+    ("AnimationConstraint", "Animation Constraint"),
+    ("BallSocketConstraint", "Ball in Socket"),
+    ("CylindricalConstraint", "Cylindrical"),
+    ("HingeConstraint", "Hinge"),
+    ("LinearVelocity", "Linear Velocity"),
+    ("LineForce", "Line Force"),
+    ("VectorForce", "Vector Force"),
+];
+const CONSTRAINT_MENU_RIGHT: &[(&str, &str)] = &[
+    ("NoCollisionConstraint", "No Collision"),
+    ("PlaneConstraint", "Plane"),
+    ("PrismaticConstraint", "Prismatic"),
+    ("RigidConstraint", "Rigid Constraint"),
+    ("RodConstraint", "Rod"),
+    ("RopeConstraint", "Rope"),
+    ("SpringConstraint", "Spring"),
+    ("Torque", "Torque"),
+    ("TorsionSpringConstraint", "Torsion Spring"),
+    ("UniversalConstraint", "Universal"),
+];
+
 fn divider(ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 46.0), Sense::hover());
@@ -63,6 +92,22 @@ fn ribbon_icon_color(icon: &str) -> Color32 {
         _ => [225, 229, 241],
     };
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+/// One row of Model > Constraint's native menu: the class's glyph and its
+/// Studio label.
+fn constraint_menu_entry(ui: &mut egui::Ui, entry: Option<(&str, &str)>, act: &mut Option<String>) {
+    let Some((class, label)) = entry else {
+        ui.label("");
+        return;
+    };
+    ui.horizontal(|ui| {
+        crate::icons::class_icon(ui, class, 16.0);
+        if ui.add(egui::Button::selectable(false, label)).clicked() {
+            *act = Some(format!("constraint:{class}"));
+            ui.close();
+        }
+    });
 }
 
 /// A top-row icon button (Play, Pause, Stop, Notifications…).
@@ -226,6 +271,41 @@ impl Editor {
         if en && resp.clicked() {
             self.run_action("device_simulator");
         }
+            let mob_on = rustudio_core::rustudio_settings::mobile_ui();
+            if top_icon(
+                ui,
+                "device-tablet",
+                if mob_on { theme::ACCENT } else { theme::TEXT },
+                true,
+            )
+            .on_hover_text("Toggle Touch / Mobile Studio UI")
+            .clicked()
+            {
+                rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let pl_on = rustudio_core::rustudio_settings::pointer_lock();
+                let pl_resp = top_icon(
+                    ui,
+                    if pl_on { "pointer-pin" } else { "pointer-off" },
+                    if pl_on { theme::ACCENT } else { theme::TEXT },
+                    true,
+                )
+                .on_hover_text(if pl_on {
+                    "Pointer Lock: On — locks cursor when orbiting camera, Shift Lock, or First Person (click to turn off)"
+                } else {
+                    "Pointer Lock: Off — free cursor orbit without browser lock banner (click to turn on)"
+                });
+                self.ui_rects.insert("test.pointer_lock", pl_resp.rect);
+                if pl_resp.clicked() {
+                    let next = !pl_on;
+                    rustudio_core::rustudio_settings::set_pointer_lock(next);
+                    if !next {
+                        rustudio_core::studio_vfs::set_pointer_lock(false);
+                    }
+                }
+            }
     }
 
     /// The tabs in ordinary layout (the compact row can scroll them).
@@ -404,6 +484,9 @@ impl Editor {
                     self.constraint_button(ui, a);
                     let weld_on = self.action_state("weld").1 == Some(true);
                     self.rb(ui, "link-plus", "Weld", "weld", weld_on, a);
+                    self.rb(ui, "eye", "Details", "constraint_details", self.show_constraint_details, a);
+                    self.rb(ui, "link", "Welds", "show_welds", self.show_welds, a);
+                    self.rb(ui, "stack-2", "On Top", "draw_constraints_on_top", self.draw_constraints_on_top, a);
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
@@ -696,11 +779,35 @@ impl Editor {
         });
     }
 
-    /// Model > Constraint: Studio 0.748's ConstraintTool dropdown listing all
-    /// mechanical & mover constraints with their Studio PNG icons.
+    /// Model > Constraint: Studio's ConstraintTool dropdown. Without Roblox's
+    /// built-in plugins it lists the same classes natively (one insertion
+    /// between the selected parts); with them, their own Studio PNG icons.
     fn constraint_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
         let (enabled, active) = self.action_state("constraint");
-        if !self.builtin_tools.plugins_enabled || !enabled {
+        if !self.builtin_tools.plugins_enabled {
+            let resp = self.rb_icon(ui, "link", None, "Constraint", active == Some(true), enabled);
+            self.ui_rects.insert("model.constraint", resp.rect);
+            let arrow = Rect::from_min_size(resp.rect.right_top() + Vec2::new(-13.0, 18.0), Vec2::splat(12.0));
+            rustudio_engine::ti::paint(ui.painter(), arrow, "chevron-down", theme::TEXT_DIM);
+            egui::Popup::menu(&resp)
+                .id(egui::Id::new(CONSTRAINT_MENU_ID))
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    egui::Grid::new("constraint_menu_grid")
+                        .num_columns(4)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            let rows = CONSTRAINT_MENU_LEFT.len().max(CONSTRAINT_MENU_RIGHT.len());
+                            for row in 0..rows {
+                                constraint_menu_entry(ui, CONSTRAINT_MENU_LEFT.get(row).copied(), act);
+                                constraint_menu_entry(ui, CONSTRAINT_MENU_RIGHT.get(row).copied(), act);
+                                ui.end_row();
+                            }
+                        });
+                });
+            return;
+        }
+        if !enabled {
             let r = self.rb(ui, "link", "Constraint", "constraint", false, act);
             self.ui_rects.insert("model.constraint", r);
             return;

@@ -11,7 +11,8 @@
 //! (the harness writes no picture, only the log and frame times).
 //!
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
-//! gets from gamescope) except under --bench, which measures unpaced.
+//! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
+//! without it, which measures unpaced.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,7 +129,13 @@ pub fn run<A: eframe::App>(
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let start = Instant::now();
-    let period = Duration::from_secs_f64(1.0 / 60.0);
+    // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
+    let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|hz| hz.is_finite() && *hz > 1e-6)
+        .unwrap_or(60.0);
+    let period = Duration::from_secs_f64(1.0 / hz);
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
@@ -138,7 +145,7 @@ pub fn run<A: eframe::App>(
                 egui::vec2(size[0] as f32, size[1] as f32),
             )),
             time: Some(start.elapsed().as_secs_f64()),
-            predicted_dt: 1.0 / 60.0,
+            predicted_dt: period.as_secs_f32(),
             max_texture_side: font_limit,
             focused: true,
             events: std::mem::take(&mut events),
@@ -187,6 +194,9 @@ pub fn run<A: eframe::App>(
         if let (Some(rs), Some(t)) = (rs.as_ref(), frame.as_ref()) {
             let jobs = ctx.tessellate(out.shapes, ppp);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
+            // (egui shows the viewport texture the frame drew: its commands
+            // are submitted first)
+            rustudio_render::render_thread::wait();
             let mut renderer = rs.renderer.write();
             for (id, deltas) in &textures_delta.set {
                 for delta in deltas {
@@ -211,7 +221,7 @@ pub fn run<A: eframe::App>(
                 });
                 renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
             }
-            rustudio_render::gpu_timing::submit(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
+            rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
             for id in &textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -245,11 +255,17 @@ pub fn run<A: eframe::App>(
             return 0;
         }
         if opts.paced {
-            next += period;
+            // RunService:setThrottleFramerateEnabled(true): at most APP_THROTTLE_FPS.
+            let step = if rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed) {
+                period.max(Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS))
+            } else {
+                period
+            };
+            next += step;
             let now = Instant::now();
             if next > now {
                 std::thread::sleep(next - now);
-            } else if now - next > period * 4 {
+            } else if now - next > step * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;
             }

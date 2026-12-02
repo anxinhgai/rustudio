@@ -869,24 +869,76 @@ impl<Tab> Tree<Tab> {
     }
 
     fn balance(&mut self, emptied_nodes: HashSet<NodeIndex>) {
-        let mut emptied_parents = HashSet::default();
-        for parent_index in emptied_nodes.into_iter().filter_map(|ni| ni.parent()) {
-            if !self[parent_index].is_parent() {
+        if emptied_nodes.is_empty() {
+            return;
+        }
+        if self.focused_node.is_some_and(|n| emptied_nodes.contains(&n)) {
+            self.focused_node = None;
+        }
+
+        // Children have larger indices. Finish each subtree before promoting it.
+        for i in (0..self.nodes.len() / 2).rev() {
+            let parent = NodeIndex(i);
+            if !self[parent].is_parent() {
                 continue;
-            } else if self[parent_index.left()].is_empty() && self[parent_index.right()].is_empty()
-            {
-                self[parent_index] = Node::Empty;
-                emptied_parents.insert(parent_index);
-            } else if self[parent_index.left()].is_empty() {
-                self.nodes.swap(parent_index.0, parent_index.right().0);
-                self[parent_index.right()] = Node::Empty;
-            } else if self[parent_index.right()].is_empty() {
-                self.nodes.swap(parent_index.0, parent_index.left().0);
-                self[parent_index.left()] = Node::Empty;
+            }
+            let left = parent.left();
+            let right = parent.right();
+            let live = |index: NodeIndex| {
+                self.nodes.get(index.0).is_some_and(|node| !node.is_empty())
+            };
+            let sibling = match (live(left), live(right)) {
+                (false, false) => {
+                    self[parent] = Node::Empty;
+                    continue;
+                }
+                (true, false) => left,
+                (false, true) => right,
+                (true, true) => {
+                    let collapsed = self[left].is_collapsed() && self[right].is_collapsed();
+                    let a = self[left].collapsed_leaf_count();
+                    let b = self[right].collapsed_leaf_count();
+                    let count = if self[parent].is_horizontal() { max(a, b) } else { a + b };
+                    self[parent].set_collapsed(collapsed);
+                    self[parent].set_collapsed_leaf_count(count);
+                    continue;
+                }
+            };
+
+            // Move shallow levels first so each destination has already been vacated.
+            for level in 0.. {
+                let source = sibling.children_at(level);
+                if source.start >= self.nodes.len() {
+                    break;
+                }
+                let end = source.end.min(self.nodes.len());
+                for (src, dst) in (source.start..end).zip(parent.children_at(level)) {
+                    self.nodes[dst] = std::mem::replace(&mut self.nodes[src], Node::Empty);
+                    if self.focused_node == Some(NodeIndex(src)) {
+                        self.focused_node = Some(NodeIndex(dst));
+                    }
+                }
             }
         }
-        if !emptied_parents.is_empty() {
-            self.balance(emptied_parents);
+        if self.nodes.first().is_some_and(Node::is_empty) {
+            self.nodes.clear();
+            self.focused_node = None;
+            self.collapsed = false;
+            self.collapsed_leaf_count = 0;
+        } else {
+            while self.nodes.last().is_some_and(Node::is_empty) {
+                self.nodes.pop();
+            }
+            if self
+                .focused_node
+                .is_some_and(|n| self.nodes.get(n.0).is_none_or(|node| !node.is_leaf()))
+            {
+                self.focused_node = None;
+            }
+            if let Some(root) = self.nodes.first() {
+                self.collapsed = root.is_collapsed();
+                self.collapsed_leaf_count = root.collapsed_leaf_count();
+            }
         }
     }
 
@@ -1003,6 +1055,47 @@ mod test {
         assert!(tree.find_tab(&Tab(0)).is_some());
     }
 
+    #[test]
+    fn filtering_promotes_the_entire_sibling_before_the_next_split() {
+        for side in [Split::Left, Split::Right] {
+            let root = NodeIndex::root();
+            let mut initial = Tree::new(vec!["viewport"]);
+            let [viewport, _] = initial.split_tabs(root, side, 0.4, vec!["temporary"]);
+            initial.split_below(viewport, 0.6, vec!["output"]);
+            let (output_before, _) = initial.find_tab(&"output").unwrap();
+            initial.set_focused_node(output_before);
+
+            let mapped = initial.filter_map_tabs(|tab| (*tab != "temporary").then_some(*tab));
+            let mut retained = initial;
+            retained.retain_tabs(|tab| *tab != "temporary");
+
+            for mut tree in [mapped, retained] {
+                assert!(!tree.nodes.last().is_some_and(Node::is_empty));
+                let (output, _) = tree.find_tab(&"output").unwrap();
+                assert_eq!(tree.focused_leaf(), Some(output));
+                tree.split_right(output, 0.5, vec!["properties"]);
+                assert_eq!(tree.find_tab(&"viewport").unwrap().0, root.left());
+                assert_eq!(tree.find_tab(&"properties").unwrap().0, root.right().right());
+            }
+        }
+    }
+
+    #[test]
+    fn filtering_all_tabs_clears_root_and_trailing_empty() {
+        let root = NodeIndex::root();
+        let mut tree = Tree::new(vec!["a"]);
+        let [a, _] = tree.split_right(root, 0.5, vec!["b"]);
+        tree.split_below(a, 0.5, vec!["c"]);
+
+        let empty_mapped = tree.filter_map_tabs::<_, &str>(|_| None);
+        assert!(empty_mapped.is_empty());
+        assert_eq!(empty_mapped.focused_leaf(), None);
+
+        tree.retain_tabs(|_| false);
+        assert!(tree.is_empty());
+        assert_eq!(tree.focused_leaf(), None);
+    }
+
     /// Tests whether `retain_tabs` works correctly with trailing `Empty` nodes
     #[test]
     fn retain_trailing_empty() {
@@ -1013,5 +1106,6 @@ mod test {
 
         tree.retain_tabs(|_| true);
         assert!(tree.find_tab(&Tab(0)).is_some());
+        assert_eq!(tree.nodes.len(), 1);
     }
 }
