@@ -4506,7 +4506,7 @@ impl Editor {
                 if let (Some(id), Some(phase), Some((x, y))) = (id, phase, xy) {
                     let pos = self.game.viewport_rect.min + egui::vec2(x, y);
                     raw.events.push(egui::Event::Touch {
-                        id: egui::TouchId(id), phase, pos, force: None,
+                        device_id: egui::TouchDeviceId(0), id: egui::TouchId(id), phase, pos, force: None,
                     });
                 } else {
                     eprintln!("harness: bad finger action {name:?}");

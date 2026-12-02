@@ -396,8 +396,16 @@ impl ServerPhase {
     }
 }
 
+/// The Enum.CloseReason a Studio Stop gives BindToClose callbacks.
+const CLOSE_REASON: &str = "DeveloperShutdown";
+
 pub struct PlaySession {
     pub mode: RunMode,
+    /// Stop has begun closing the session: the client left and the server's
+    /// BindToClose callbacks are running (since this instant).
+    pub(crate) closing: Option<std::time::Instant>,
+    /// Every BindToClose returned, or the shutdown deadline passed.
+    pub(crate) close_done: bool,
     /// Place content loads only Roblox content while this session lives
     /// (assets::place_content_allowed).
     _scripts_running: Option<rustudio_core::assets::ScriptsRunning>,
@@ -498,6 +506,8 @@ impl PlaySession {
             npcs: Default::default(),
             own_client: Default::default(),
             mode,
+            closing: None,
+            close_done: false,
             _scripts_running: None,
             saved_doc: Some(saved_doc),
             saved_cam,
@@ -1353,7 +1363,80 @@ impl Game {
         }
     }
 
+    pub const CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn is_closing(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.closing.is_some())
+    }
+
+    pub fn close_finished(&self) -> bool {
+        self.play.as_ref().is_some_and(|s| s.closing.is_some() && s.close_done)
+    }
+
+    /// Begins Studio's orderly close, leaving immediate stops to stop_play_now.
+    pub fn begin_close(&mut self, host: &mut dyn GameHost) {
+        let _ = host;
+        if self.play.as_ref().is_none_or(|s| s.closing.is_some()) {
+            return;
+        }
+        self.wait_for_play_physics();
+        self.server_front();
+        self.player_leaves("Unknown");
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Err(e) = rustudio_engine::runtime::begin_close(&rt.lua, CLOSE_REASON) {
+                rt.report_error(&e);
+            }
+            rt.dispatch();
+        });
+        self.shown_front();
+        if let Some(s) = self.play.as_mut() {
+            s.closing = Some(std::time::Instant::now());
+        }
+        self.update_close_state();
+        if !self.close_finished() {
+            self.info("Stopping: the server is running its BindToClose callbacks (Stop again to end now)");
+        }
+    }
+
+    pub(crate) fn update_close_state(&mut self) {
+        let Some(since) = self.play.as_ref().filter(|s| !s.close_done).and_then(|s| s.closing) else {
+            return;
+        };
+        let pending = self.with_play_side(Side::Server, |rt, _, _| rustudio_engine::runtime::close_pending(&rt.lua)).unwrap_or(false);
+        let late = since.elapsed() >= Self::CLOSE_DEADLINE;
+        if pending && late {
+            self.warn("Cancelling remaining scheduled operations due to shutdown deadline being reached");
+        }
+        if !pending || late {
+            if let Some(s) = self.play.as_mut() {
+                s.close_done = true;
+            }
+        }
+    }
+
     pub fn stop_play(&mut self, host: &mut dyn GameHost) {
+        self.stop_play_now(host)
+    }
+
+    /// Stop once begins the close; Stop while closing ends the session now.
+    pub fn request_stop(&mut self, host: &mut dyn GameHost) {
+        if !self.is_playing() {
+            return;
+        }
+        if self.is_closing() || self.teleport_to.is_some() || self.fixed_dt.is_some() {
+            return self.stop_play_now(host);
+        }
+        if self.play_thread.is_some() {
+            self.begin_close_worker();
+            if let Some(s) = self.play.as_mut() {
+                s.closing = Some(std::time::Instant::now());
+            }
+        } else {
+            self.begin_close(host);
+        }
+    }
+
+    pub fn stop_play_now(&mut self, host: &mut dyn GameHost) {
         // (a teleport ends this session to start the destination's)
         let teleporting = self.teleport_to.is_some() || std::mem::take(&mut self.quiet_stop);
         if teleporting {
@@ -1374,7 +1457,9 @@ impl Game {
                 s.server_phase = None;
             }
             self.server_front();
-            self.fire_player_removing();
+            if self.play.as_ref().is_some_and(|s| s.closing.is_none()) {
+                self.fire_player_removing();
+            }
             // The Play DataModels' plugin copies unload with them, the
             // client's first (measured in Studio: PlayClient, then PlayServer).
             self.with_side(Side::Client, |rt, _, _| host.unload_plugins(rt));
@@ -3252,6 +3337,7 @@ impl Game {
             if self.play.is_some() {
                 let _ = self.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
             }
+            self.update_close_state();
         }
     }
 
@@ -3273,6 +3359,7 @@ impl Game {
             self.threaded_step(keyboard, dt, host);
         } else {
             self.step_play(dt, host, &keyboard, false);
+            self.update_close_state();
         }
     }
 
@@ -3866,6 +3953,8 @@ impl Game {
         let began = std::mem::take(began);
         let ended = std::mem::take(ended);
         let (mode, dt, realtime) = (phase.mode, phase.dt, phase.realtime);
+        // The client has left while the server closes, as in Studio.
+        let mode = if self.play.as_ref().is_some_and(|s| s.closing.is_some()) { RunMode::Run } else { mode };
         let (humanoid_server, seat_server) = (phase.humanoid_server, phase.seat_server);
         let velocities = std::mem::take(&mut phase.velocities);
         let state_names = std::mem::take(&mut phase.state_names);

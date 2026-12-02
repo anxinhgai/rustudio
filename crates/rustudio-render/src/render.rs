@@ -4316,6 +4316,12 @@ impl Renderer {
 
     /// Bumps whenever the static scene is rebuilt: the scene environment
     /// probe's world revision (env_probe.rs).
+    /// The current render target's pixel size and sample count, for the
+    /// native performance report.
+    pub fn target_info(&self) -> Option<([u32; 2], u32)> {
+        self.target.as_ref().map(|t| (t.size, t.samples))
+    }
+
     pub fn static_gen(&self) -> u64 {
         self.static_gen
     }

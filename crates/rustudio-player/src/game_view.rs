@@ -2489,6 +2489,11 @@ impl Game {
         }
     }
 
+    /// Quality and target information for one native performance report.
+    pub fn perf_view(&self) -> (Option<u8>, Option<([u32; 2], u32)>) {
+        (self.quality_profile().map(|p| p.level()), self.renderer.as_ref().and_then(|r| r.target_info()))
+    }
+
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
         let mut prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {

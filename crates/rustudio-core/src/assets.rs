@@ -586,7 +586,20 @@ pub struct AssetStore {
     deferred: Vec<AssetRef>,
     /// Results `wait_pending` took off the channel, for the next `poll`.
     early: Vec<(AssetRef, Result<(), String>)>,
+    /// One coalesced download burst, for the status bar and summary log.
+    burst: Burst,
 }
+
+#[derive(Default)]
+struct Burst {
+    started: Option<Instant>,
+    last_activity: Option<Instant>,
+    queued: usize,
+    loaded: usize,
+    failed: usize,
+}
+
+const BURST_QUIET: Duration = Duration::from_secs(1);
 
 impl Default for AssetStore {
     fn default() -> Self {
@@ -603,6 +616,7 @@ impl Default for AssetStore {
             auth_told: false,
             deferred: Vec::new(),
             early: Vec::new(),
+            burst: Burst::default(),
         }
     }
 }
@@ -1984,6 +1998,9 @@ impl AssetStore {
         {
             let client = self.client.clone().or_else(session_client);
             self.pending.insert(a);
+            self.burst.started.get_or_insert_with(Instant::now);
+            self.burst.last_activity = Some(Instant::now());
+            self.burst.queued += 1;
             let tx = self.tx.clone();
             wasm_queue_fetch(
                 a,
@@ -1999,6 +2016,9 @@ impl AssetStore {
         {
             let client = self.client.clone().or_else(session_client);
             self.pending.insert(a);
+            self.burst.started.get_or_insert_with(Instant::now);
+            self.burst.last_activity = Some(Instant::now());
+            self.burst.queued += 1;
             let tx = self.tx.clone();
             schedule(Priority::Needed, move || {
                 let result = download_shared(a, || {
@@ -2050,6 +2070,8 @@ impl AssetStore {
             self.pending.retain(|p| *p != a);
             match r {
                 Ok(()) => {
+                    self.burst.loaded += 1;
+                    self.burst.last_activity = Some(Instant::now());
                     self.messages.push(format!("Downloaded asset {}", a.id));
                     done.push(a);
                 }
@@ -2061,6 +2083,8 @@ impl AssetStore {
                         .flatten()
                     {
                         self.memory.insert(a, Arc::new(b));
+                        self.burst.loaded += 1;
+                        self.burst.last_activity = Some(Instant::now());
                         done.push(a);
                         continue;
                     }
@@ -2075,11 +2099,30 @@ impl AssetStore {
                     }
                     self.messages
                         .push(format!("Asset {} could not be downloaded: {e}", a.id));
+                    self.burst.failed += 1;
+                    self.burst.last_activity = Some(Instant::now());
                     self.failed.insert(a, e);
                 }
             }
         }
+        let quiet = self.burst.last_activity.is_none_or(|t| t.elapsed() >= BURST_QUIET);
+        if self.pending.is_empty() && quiet {
+            if let Some(t0) = self.burst.started.take() {
+                let elapsed = self.burst.last_activity.map_or(t0.elapsed(), |t| t.duration_since(t0));
+                let b = std::mem::take(&mut self.burst);
+                if b.loaded + b.failed > 0 {
+                    let failed = if b.failed > 0 { format!(", {} could not be loaded", b.failed) } else { String::new() };
+                    self.messages.push(format!("Loaded {} asset{} in {:.1} s{failed}", b.loaded, if b.loaded == 1 { "" } else { "s" }, elapsed.as_secs_f64()));
+                }
+            }
+        }
         done
+    }
+
+    /// (finished, asked for) since the queue was last empty.
+    pub fn progress(&self) -> Option<(usize, usize)> {
+        (self.burst.started.is_some() && !self.pending.is_empty())
+            .then(|| (self.burst.loaded + self.burst.failed, self.burst.queued.max(1)))
     }
 
     pub fn busy(&self) -> bool {

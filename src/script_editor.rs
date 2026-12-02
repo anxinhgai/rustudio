@@ -408,8 +408,6 @@ pub struct ScriptBuf {
 #[derive(Default)]
 pub struct ScriptTabs {
     pub bufs: HashMap<Ref, ScriptBuf>,
-    /// The place's Luau index for the completions, rebuilt as it changes.
-    pub intel: crate::luau_intel::Intel,
     /// Lines (1-based) to put the cursor on and scroll to once the tab
     /// draws (the profiler's "Open script at line N").
     pub goto: HashMap<Ref, usize>,
@@ -672,35 +670,6 @@ impl Editor {
                 end_col: 1,
                 message: msg.clone(),
             });
-            keep(&strip.response);
-        }
-        // The built-in completions for the caret (src/luau_intel): a tap
-        // puts one in place of what was typed of it; the call's signature
-        // with the parameter the caret is at.
-        let mut accept_intel: Option<crate::luau_intel::Completion> = None;
-        if let Some(sig) = &buf.sig {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.label(RichText::new(format!("{}(", sig.name)).small().color(theme::TEXT_DIM));
-                for (i, p) in sig.parameters.iter().enumerate() {
-                    let active = sig.active_parameter == Some(i);
-                    let t = RichText::new(if i + 1 < sig.parameters.len() { format!("{p}, ") } else { p.clone() }).small();
-                    ui.label(if active { t.strong().color(theme::TEXT) } else { t.color(theme::TEXT_DIM) });
-                }
-                ui.label(RichText::new(")").small().color(theme::TEXT_DIM));
-            });
-        }
-        if !buf.intel.is_empty() {
-            let strip = ui.horizontal_wrapped(|ui| {
-                for c in buf.intel.iter().take(if cfg!(any(target_os = "android", target_os = "ios")) { 8 } else { 12 }) {
-                    let b = ui.small_button(&c.label);
-                    let b = if c.detail.is_empty() { b } else { b.on_hover_text(&c.detail) };
-                    if b.clicked() {
-                        accept_intel = Some(c.clone());
-                    }
-                }
-            });
-            keep(&strip.response);
         }
         all_diags.sort_by_key(|d| (d.line, d.col, matches!(d.severity, runtime::DiagSeverity::Warning)));
         let error_count = all_diags

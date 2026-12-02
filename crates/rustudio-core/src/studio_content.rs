@@ -217,6 +217,15 @@ fn studio_version(version: &str) -> Option<&str> {
         .map(|_| version)
 }
 
+/// Which Studio deployment a content root is: rustudio's download marker,
+/// else a Studio / Vinegar version folder's own name (`version-…`).
+pub fn content_deployment(root: &Path) -> Option<String> {
+    if let Ok(marker) = std::fs::read_to_string(root.join(MARKER)) {
+        return marker.split_whitespace().next().and_then(studio_version).map(str::to_owned);
+    }
+    root.file_name()?.to_str().and_then(studio_version).map(str::to_owned)
+}
+
 fn has_view_selector(root: &Path) -> bool {
     root.join("StudioContent/models/ViewSelector/Basic.mesh").is_file()
         && ["back", "bottom", "front", "left", "right", "top"].iter().all(|face| {

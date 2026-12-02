@@ -11,6 +11,7 @@ pub mod game;
 pub mod game_view;
 pub mod keys;
 pub mod luau_eval;
+pub mod perf_report;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod offscreen;
 pub mod play;
