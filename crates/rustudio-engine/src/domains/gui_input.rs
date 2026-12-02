@@ -197,10 +197,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetCurrentPlayers", "Dialog"),
 ];
 
-/// The touch buttons of ContextActionService without the CoreScripts
-/// (`touch_buttons_ui`, run by gui_input.luau).
-const LUAU_TOUCH_BUTTONS: &str = include_str!("context_action_touch.luau");
-
 /// Yielding methods, written in gui_input.luau (put in `__rs_lua_methods`).
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GenerateTextAsync", "TextGenerator"),
@@ -351,6 +347,8 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("GuiService", "DisplayScalingMode"),
     ("GuiService", "ViewportSizeInMM"),
     ("GuiService", "IsWindows"),
+    ("UserInputService", "OnScreenKeyboardPosition"),
+    ("UserInputService", "OnScreenKeyboardSize"),
     ("UserInputService", "UserHeadCFrame"),
     ("GuiObject", "GuiState"),
     ("GuiObject", "InputSink"),
@@ -1570,13 +1568,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, ()| {
             let evs = std::mem::take(&mut crate::gui::share().drags);
             let out = lua.create_table()?;
-            for (r, kind, x, y, finger) in evs {
+            for (r, kind, x, y) in evs {
                 let t = lua.create_table()?;
                 t.set("obj", inst_value(lua, r)?)?;
                 t.set("kind", kind)?;
                 t.set("x", x)?;
                 t.set("y", y)?;
-                t.set("finger", finger)?;
                 out.push(t)?;
             }
             Ok(out)
@@ -1730,7 +1727,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 .replace("SelectedCoreObject", "SelectedObject")
                 .replace("game:GetEngineFeature(\"ClosestVisibleDialogAPI\")", "false");
             let src = format!("local __D = ...\n{src}");
-            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2").set_environment(crate::globals_parity::new_privileged_env(lua, None)?).into_function()?;
+            let f = lua.load(src).set_name("=CoreGui.RobloxGui.CoreScripts/MainBotChatScript2").set_environment(crate::globals_parity::new_env(lua, None)?).into_function()?;
             Ok(Value::Function(f))
         })?,
     )?;

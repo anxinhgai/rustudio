@@ -1534,6 +1534,16 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
 /// the local store), Pending while a background thread downloads them.
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
 /// animations the same way: a track's Length is 0 until its asset arrives).
+/// Whether a script asking for `id` now has to wait for a download, starting
+/// that fetch on the asset workers when needed. Generated, local and bundled
+/// `rbxasset://` content is already at hand and never waits.
+pub fn script_fetch_pending(id: &str) -> bool {
+    match asset_ref(id) {
+        Some(a) if a.version.is_none() && !cache_path(a).exists() => matches!(public_prefetch(a.id), Fetch::Pending),
+        _ => false,
+    }
+}
+
 pub fn public_prefetch(id: u64) -> Fetch {
     let key=format!("rbxassetid://{id}");
     content_track(&key,1);
