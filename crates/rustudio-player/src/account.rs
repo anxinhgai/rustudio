@@ -265,6 +265,8 @@ impl Account {
                                     "the cookie file, now in the login keyring".to_string(),
                                 CookieSource::File { imported: false } =>
                                     "the cookie file (the keyring couldn't store it)".to_string(),
+                                CookieSource::PrivateFile => "the app-private session file".to_string(),
+                                CookieSource::Memory => "this run only (no session store accepted it)".to_string(),
                             }
                         ),
                     ));
@@ -379,7 +381,7 @@ impl Account {
             return;
         }
         self.restored = true;
-        if cfg!(target_os = "android") {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
             if let Some(q) = rustudio_account::quick_login::QuickLogin::pending() {
                 self.resume_browser_sign_in(q);
                 return;
@@ -552,7 +554,7 @@ impl Account {
         let label = if resume.is_some() { "Going on with the browser sign-in" } else { "Signing in with the browser" };
         self.connect(label, true, move |cfg| {
             let fail = |m: String| SignedOut::Rejected(m);
-            let keep_on_disk = cfg!(target_os = "android");
+            let keep_on_disk = cfg!(any(target_os = "android", target_os = "ios"));
             let q = match resume {
                 Some(q) => {
                     trace(&format!("taking up code {} again after a restart", q.code));

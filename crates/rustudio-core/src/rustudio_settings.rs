@@ -863,23 +863,23 @@ pub fn weak_gpu() -> bool {
 
 /// A Performance row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
-    choice_default_for(key, weak_gpu(), cfg!(target_os = "android"))
+    choice_default_for(key, weak_gpu(), cfg!(any(target_os = "android", target_os = "ios")))
 }
 
 /// `choice_default` by its inputs: Graphics quality is Automatic on a weak
-/// GPU (and every phone counts as one: gpu_caps.rs `weak_reason`); on
-/// Android the 3D resolution starts at 75% — the first phone measurements
-/// fell well under the display's rate at full resolution, and at a phone's
-/// pixel density three quarters reads as sharp — until the dialog says
-/// otherwise — and the frame limit at 60, as Roblox's phone client: a 90
-/// or 120 Hz display would otherwise run the game, its scripts and its
-/// physics at the display's rate, for the CPU, the battery and the heat
-/// that throttles the cores (app.rs `pace_frame`).
-fn choice_default_for(key: &str, weak: bool, android: bool) -> Option<&'static str> {
+/// GPU (and every phone counts as one: gpu_caps.rs `weak_reason`); on a
+/// phone the 3D resolution starts at 75% — full-resolution rendering fell
+/// well under the display's rate in the phone measurements, and at this
+/// pixel density three quarters still reads as sharp — until the dialog
+/// says otherwise. The frame limit starts at 60, as Roblox's phone client:
+/// a 90 or 120 Hz display would otherwise run the game, its scripts and
+/// its physics at the display's rate, for the CPU, the battery and the
+/// heat that throttles the cores (app.rs `pace_frame`).
+fn choice_default_for(key: &str, weak: bool, phone: bool) -> Option<&'static str> {
     match key {
         "quality" if weak => Some("automatic"),
-        "resolution" if android => Some("75"),
-        "fps" if android => Some("60"),
+        "resolution" if phone => Some("75"),
+        "fps" if phone => Some("60"),
         _ => None,
     }
 }

@@ -242,6 +242,14 @@ impl Game {
         }
     }
 
+    /// Answers the phone's memory warning without discarding the document,
+    /// GPU resources, downloads in flight or any editor feature. The two
+    /// return values are downloaded bytes and unpinned decoded pixels made
+    /// reclaimable (shared copies may still be in use elsewhere).
+    pub fn release_memory(&mut self) -> (usize, usize) {
+        (self.assets.trim_memory(), self.textures.trim_memory())
+    }
+
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
@@ -256,7 +264,7 @@ impl Game {
             let r = Renderer::with_caps(&rs.device, &rs.queue, &caps);
             // (a phone shows black until the first frame: logcat
             // `RustStdoutStderr` tells how long the renderer took of it)
-            if cfg!(target_os = "android") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some() {
+            if cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some() {
                 eprintln!("[startup] renderer built in {} ms", t0.elapsed().as_millis());
             }
             r

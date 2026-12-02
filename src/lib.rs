@@ -1330,7 +1330,18 @@ pub fn run() -> eframe::Result<()> {
             macos::install_menu();
             macos::set_wake(&cc.egui_ctx);
         }
-        Ok(Box::new(app::RustudioApp::new(cc, open, harness, demo)))
+        #[cfg(target_os = "ios")]
+        android::jni::install();
+        let mut app = app::RustudioApp::new(cc, open, harness, demo);
+        #[cfg(target_os = "ios")]
+        {
+            // The iOS entry uses the same eframe constructor as desktop;
+            // install the touch defaults and UIKit observers here as the
+            // Android activity does in its own constructor.
+            android::touch::setup(&mut app, &cc.egui_ctx);
+            android::cutout::request();
+        }
+        Ok(Box::new(app))
     };
     // The desktop's own winit loop keeps plugins ticking while the window
     // is hidden (src/native_loop.rs); the Android entry point runs eframe

@@ -109,10 +109,17 @@ pub fn cookie_file() -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CookieSource {
     Keyring,
+    /// The app-container fallback used when iOS/Android's keyring refuses
+    /// an otherwise valid session. The directory is private to the app and
+    /// the file is owner-only (0700/0600 on Unix).
+    PrivateFile,
     /// Read from the import file (and copied into the keyring if it could be).
     File {
         imported: bool,
     },
+    /// Roblox accepted the session but every persistent store failed. It is
+    /// valid for this run and must not be represented as signed out.
+    Memory,
 }
 
 fn keyring_disabled() -> bool {
@@ -189,12 +196,68 @@ mod legacy {
     }
 }
 
-/// Reads a session from the keyring (entry `user` under service
-/// `rustudio`), else from where `secret-tool` kept it before.
-fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
-    if keyring_disabled() {
-        return None;
+/// The app-private fallback is separate from `roblox-cookie`, which remains
+/// an import file owned by the person. This distinction lets sign-out remove
+/// only what rustudio itself created.
+fn private_secret_file(user: &str) -> PathBuf {
+    let name: String = user.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    cookie_file().parent().unwrap_or_else(|| std::path::Path::new(".")).join("sessions").join(format!("{name}.secret"))
+}
+
+fn private_secret_load(user: &str) -> Option<Cookie> {
+    let path = private_secret_file(user);
+    let meta = std::fs::metadata(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            eprintln!("[Warn] Roblox: ignoring {} because it is readable by other users", path.display());
+            return None;
+        }
     }
+    Cookie::new(&std::fs::read_to_string(path).ok()?)
+}
+
+fn private_secret_store(user: &str, c: &Cookie) -> Result<()> {
+    use std::io::Write;
+    let path = private_secret_file(user);
+    let dir = path.parent().ok_or_else(|| Error::new("the private session folder has no parent"))?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let temporary = path.with_extension("secret.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(c.0.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn private_secret_clear(user: &str) {
+    let path = private_secret_file(user);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("secret.tmp"));
+}
+
+/// Reads only the system keyring / its legacy `secret-tool` entry.
+fn system_secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
     if let Ok(Some(v)) = crate::store::load(user) {
         return Cookie::new(&String::from_utf8_lossy(&v));
     }
@@ -205,17 +268,80 @@ fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
     Some(c)
 }
 
+/// Reads a session from the system keyring, its legacy entry, or the mobile
+/// app-private fallback written after a keyring failure.
+fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
+    if keyring_disabled() {
+        return None;
+    }
+    // A fallback file means the most recent native write failed. Prefer it:
+    // the keyring may still hold the previous account's cookie.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(c) = private_secret_load(user) {
+        return Some(c);
+    }
+    system_secret_lookup(user, legacy_attrs)
+}
+
+fn active_secret() -> Option<(Cookie, CookieSource)> {
+    if keyring_disabled() {
+        return None;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(c) = private_secret_load(KEYRING_KEY) {
+        return Some((c, CookieSource::PrivateFile));
+    }
+    system_secret_lookup(KEYRING_KEY, &LEGACY_COOKIE).map(|c| (c, CookieSource::Keyring))
+}
+
+/// Where the active cookie was actually stored, for an honest UI immediately
+/// after a fallback write (not only after the next process starts).
+pub fn active_cookie_source() -> CookieSource {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if private_secret_load(KEYRING_KEY).is_some() {
+        return CookieSource::PrivateFile;
+    }
+    if system_secret_lookup(KEYRING_KEY, &LEGACY_COOKIE).is_some() {
+        CookieSource::Keyring
+    } else {
+        CookieSource::PrivateFile
+    }
+}
+
 fn secret_store(user: &str, c: &Cookie) -> Result<()> {
     if keyring_disabled() {
         return Err(Error::new("keyring disabled (RUSTUDIO_NO_KEYRING)"));
     }
-    crate::store::save(user, c.0.as_bytes())
-        .map_err(|_| Error::new("the login keyring refused to store the session"))
+    match crate::store::save(user, c.0.as_bytes()) {
+        Ok(()) => {
+            private_secret_clear(user);
+            Ok(())
+        }
+        Err(native) => {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                private_secret_store(user, c).map_err(|file| {
+                    Error::new(format!("the login keyring refused to store the session ({native}); the app-private file failed too: {file}"))
+                })?;
+                // Best effort only: the fallback is preferred on reads even
+                // if a stale native value cannot be removed.
+                let _ = crate::store::delete(user);
+                eprintln!("[Warn] Roblox: the login keyring refused the session ({native}); using the app-private session file");
+                Ok(())
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let _ = native;
+                Err(Error::new("the login keyring refused to store the session"))
+            }
+        }
+    }
 }
 
 /// Removes the keyring entry and any copy `secret-tool` kept, so an old one
 /// can't come back after sign-out.
 fn secret_clear(user: &str, legacy_attrs: &[&str]) {
+    private_secret_clear(user);
     if keyring_disabled() {
         return;
     }
@@ -328,23 +454,28 @@ pub fn file_cookie() -> Result<Option<Cookie>> {
 /// A cookie file that differs from the keyring copy wins once: it is the
 /// person pasting a fresh session after the old one expired.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
-    let keyring = keyring_cookie();
+    let active = active_secret();
     if !allow_file {
-        return Ok(keyring.map(|c| (c, CookieSource::Keyring)));
+        return Ok(active);
     }
     let file = match file_cookie() {
         Ok(f) => f,
-        Err(e) if keyring.is_none() => return Err(e),
+        Err(e) if active.is_none() => return Err(e),
         Err(_) => None,
     };
-    match (keyring, file) {
-        (Some(k), Some(f)) if k.0 == f.0 || file_seen(&f) => Ok(Some((k, CookieSource::Keyring))),
+    match (active, file) {
+        (Some((k, source)), Some(f)) if k.0 == f.0 || file_seen(&f) => Ok(Some((k, source))),
         (_, Some(f)) => {
             let imported = keyring_store(&f).is_ok();
             mark_seen(&f);
-            Ok(Some((f, CookieSource::File { imported })))
+            let source = if imported && matches!(active_cookie_source(), CookieSource::PrivateFile) {
+                CookieSource::PrivateFile
+            } else {
+                CookieSource::File { imported }
+            };
+            Ok(Some((f, source)))
         }
-        (Some(k), None) => Ok(Some((k, CookieSource::Keyring))),
+        (Some(active), None) => Ok(Some(active)),
         (None, None) => Ok(None),
     }
 }
@@ -541,7 +672,7 @@ fn rotation_value(headers: &ureq::http::HeaderMap) -> Option<Cookie> {
 /// back on the next start.
 fn persist_rotation(new: &Cookie, old: &Cookie, user_id: u64) {
     let _storage = SESSION_STORAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let active = keyring_cookie().is_some_and(|c| c.0 == old.0);
+    let active = active_secret().is_some_and(|(c, _)| c.0 == old.0);
     let saved_active = active && secret_store(KEYRING_KEY, new).is_ok();
     // An old downloader must not restore a forgotten or replaced account.
     if account_cookie(user_id).is_some_and(|c| c.0 == old.0) {

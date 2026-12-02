@@ -37,9 +37,34 @@ pub struct DeviceMemory {
 }
 
 pub fn device_memory() -> Option<DeviceMemory> {
-    // iOS doesn't expose total/available like Android's ActivityManager.
-    // Return None; the tick will omit the device line.
-    None
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> usize;
+    }
+    let mut total = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: sysctlbyname writes exactly `len` bytes to `total`; the name
+    // is static and the availability call is present from iOS 13, our
+    // deployment target.
+    let ok = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        ) == 0
+    };
+    if !ok || total == 0 {
+        return None;
+    }
+    let available = unsafe { os_proc_available_memory() } as u64;
+    let threshold = (total / 10).clamp(256 * 1024 * 1024, 768 * 1024 * 1024);
+    Some(DeviceMemory {
+        total_mb: total >> 20,
+        available_mb: available >> 20,
+        threshold_mb: threshold >> 20,
+        low: available > 0 && available < threshold,
+    })
 }
 
 fn device_line() -> String {
@@ -51,6 +76,13 @@ fn device_line() -> String {
 
 pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
     let now = Instant::now();
+    // Take this once: the old two checks consumed the notification before
+    // the cleanup branch, so UIKit's warning was logged but never trimmed.
+    let low = crate::android::lifecycle::take_low_memory();
+    if low {
+        rustudio_core::heap::trim();
+        log::warn!("memory: low-memory warning (resident {} MB){}", resident_mb().unwrap_or(0), device_line());
+    }
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
     let w = watch.get_or_insert(Watch { read: now - EVERY, logged: None });
     if now.duration_since(w.read) < EVERY {
@@ -62,12 +94,8 @@ pub fn tick(doing: &str, detail: impl FnOnce() -> String) {
     let up = mb >= prev_mb + STEP_UP_MB;
     let down = mb + STEP_DOWN_MB <= prev_mb;
     let first = w.logged.is_none();
-    if !(first || up || down) && !crate::android::lifecycle::take_low_memory() {
+    if !(first || up || down || low) {
         return;
-    }
-    if crate::android::lifecycle::take_low_memory() {
-        rustudio_core::heap::trim();
-        log::warn!("memory: low-memory warning (resident {mb} MB){}", device_line());
     }
     let delta = mb as i64 - prev_mb as i64;
     let elapsed = now.duration_since(prev_when).as_secs_f32();

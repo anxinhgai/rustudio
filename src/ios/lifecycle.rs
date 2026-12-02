@@ -9,6 +9,10 @@ pub fn note_low_memory() {
     LOW_MEMORY.store(true, Ordering::Relaxed);
 }
 
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::Relaxed)
+}
+
 pub fn take_low_memory() -> bool {
     LOW_MEMORY.swap(false, Ordering::Relaxed)
 }

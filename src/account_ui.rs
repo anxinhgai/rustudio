@@ -18,6 +18,13 @@ pub(crate) use destination::Picker;
 
 impl Editor {
     pub fn account_window(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "ios")]
+        if let Some(error) = crate::browser::take_error() {
+            self.game.account.add_error = Some(error.clone());
+            if let Some(quick) = &self.game.account.quick {
+                *quick.note.lock().unwrap_or_else(|e| e.into_inner()) = error;
+            }
+        }
         if self.game.account.open || self.cloud_upload_mode().is_some() {
             self.game.account.restore();
         }
@@ -34,12 +41,15 @@ impl Editor {
 
     /// The account dropdown under the top-right account button.
     fn account_popover(&mut self, ctx: &egui::Context) {
-        const W: f32 = 300.0;
         let button = self.ui_rects.get("account").copied();
         let screen = ctx.content_rect();
+        // A 300-point desktop popup must not stick past a 320/375-point
+        // phone screen. The same content simply gets a narrower column.
+        let w = 300.0_f32.min((screen.width() - 16.0).max(220.0)).min(screen.width());
+        let button = button.filter(|_| screen.width() > 0.0);
         let pos = match button {
-            Some(r) => egui::pos2((r.max.x - W).max(screen.min.x + 8.0), r.max.y + 6.0),
-            None => egui::pos2(screen.max.x - W - 8.0, screen.min.y + 40.0),
+            Some(r) => egui::pos2((r.max.x - w).clamp(screen.min.x + 4.0, (screen.max.x - w - 4.0).max(screen.min.x + 4.0)), r.max.y + 6.0),
+            None => egui::pos2((screen.max.x - w - 4.0).max(screen.min.x + 4.0), screen.min.y + 40.0),
         };
         let frame = egui::Frame::new()
             .fill(theme::PANEL_DARK)
@@ -58,7 +68,7 @@ impl Editor {
         .align_alternatives(&[])
         .frame(frame)
         .show(|ui| {
-            ui.set_width(W);
+            ui.set_width(w);
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
             self.account_contents(ui);
         })
@@ -206,7 +216,12 @@ impl Editor {
                         });
                     if code.is_some() && !q.opened {
                         q.opened = true;
-                        crate::browser::open_url(ui.ctx(), rustudio_account::quick_login::CONFIRM_URL);
+                        if let Err(error) = crate::browser::try_open_url(ui.ctx(), rustudio_account::quick_login::CONFIRM_URL) {
+                            *q.note.lock().unwrap_or_else(|e| e.into_inner()) = format!("Couldn't open Safari: {error}. The code is kept; tap “Open the page again”.");
+                            // Keep `opened` set: clearing it here would retry
+                            // automatically on every frame. Only the explicit
+                            // “Open the page again” link asks for another try.
+                        }
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
                 } else {
@@ -338,6 +353,8 @@ impl Editor {
                 let id = active.map(|i| format!("ID {i}")).unwrap_or_default();
                 let place = match a.source {
                     Some(CookieSource::Keyring) | Some(CookieSource::File { imported: true }) => "login keyring",
+                    Some(CookieSource::PrivateFile) => "app-private session file",
+                    Some(CookieSource::Memory) => "this run only",
                     _ => "cookie file",
                 };
                 ui.label(RichText::new(format!("{id}  ·  {avatar}  ·  {place}")).size(11.0).color(theme::TEXT_DIM));

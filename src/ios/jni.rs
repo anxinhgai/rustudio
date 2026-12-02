@@ -3,13 +3,13 @@
 //! platform-neutral; nothing here is JNI.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{class, msg_send};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSRect, NSString};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type KeyboardAnswer = Arc<Mutex<Option<Result<i32>>>>;
@@ -18,6 +18,10 @@ pub type ClipboardAnswer = Arc<Mutex<Option<Result<Option<String>>>>>;
 /// Last keyboard height in physical pixels, updated by the UIKit
 /// notification observer installed in [`install`].
 static KEYBOARD_PX: AtomicI32 = AtomicI32::new(0);
+static SAFE_AREA_PX: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+static SAFE_AREA_READY: AtomicBool = AtomicBool::new(false);
+static SAFE_AREA_REQUESTED: AtomicBool = AtomicBool::new(false);
+static URL_ERROR: Mutex<Option<String>> = Mutex::new(None);
 
 fn cls(name: &std::ffi::CStr) -> &'static AnyClass {
     AnyClass::get(name).unwrap_or_else(|| panic!("Objective-C class {:?} is unavailable", name))
@@ -27,8 +31,60 @@ fn ns(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
 
-/// Installs the keyboard frame observer. Safe to call once at start.
+type MainJob = Box<dyn FnOnce() + Send + 'static>;
+
+extern "C" fn call_main_job(context: *mut c_void) {
+    // SAFETY: `run_on_main` transferred one boxed job to this callback.
+    let job = unsafe { Box::from_raw(context.cast::<MainJob>()) };
+    run_main_job(*job);
+}
+
+fn run_main_job(job: MainJob) {
+    // A Rust panic must not unwind through UIKit/libdispatch (that aborts
+    // the whole app). A failed bridge operation is an application error,
+    // not a reason to discard the open document.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        log::error!("iOS: a UIKit bridge operation panicked; the editor stays open");
+    }
+}
+
+/// Runs UIKit work on the main thread without making a worker wait for it.
+/// On the main thread the work is immediate, so browser errors are reported
+/// in the same frame where possible.
+fn run_on_main(job: MainJob) {
+    unsafe extern "C" {
+        fn pthread_main_np() -> i32;
+        // dispatch_get_main_queue() is an inline C helper, not an exported
+        // function. Its exported storage is the main queue itself.
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+    // SAFETY: these libSystem functions have no Rust aliasing requirements.
+    if unsafe { pthread_main_np() } != 0 {
+        run_main_job(job);
+        return;
+    }
+    let context = Box::into_raw(Box::new(job)).cast::<c_void>();
+    unsafe { dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q).cast_mut(), context, call_main_job) };
+}
+
+fn note_url_error(message: String) {
+    log::warn!("browser: {message}");
+    *URL_ERROR.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+}
+
+pub fn take_url_error() -> Option<String> {
+    URL_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// Installs the keyboard and memory-warning observers. Safe to call once at start.
 pub fn install() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(install_observers);
+}
+
+fn install_observers() {
     use block2::RcBlock;
     use objc2_foundation::NSNotificationCenter;
     let center = NSNotificationCenter::defaultCenter();
@@ -65,6 +121,21 @@ pub fn install() {
     }
     // The notification center copies the block; keep our RcBlock alive too.
     std::mem::forget(block);
+
+    let warning_name = ns("UIApplicationDidReceiveMemoryWarningNotification");
+    let warning = RcBlock::new(|_note: *mut AnyObject| {
+        super::lifecycle::note_low_memory();
+    });
+    unsafe {
+        let _: *mut AnyObject = msg_send![
+            &*center,
+            addObserverForName: &*warning_name,
+            object: std::ptr::null::<AnyObject>(),
+            queue: std::ptr::null::<AnyObject>(),
+            usingBlock: RcBlock::as_ptr(&warning)
+        ];
+    }
+    std::mem::forget(warning);
 }
 
 pub fn keyboard_height_later() -> KeyboardAnswer {
@@ -103,19 +174,42 @@ pub fn clipboard_get_later() -> ClipboardAnswer {
 }
 
 pub fn open_url(url: &str) -> Result<()> {
-    unsafe {
+    use block2::RcBlock;
+    if url.trim().is_empty() {
+        return Err("the browser URL is empty".into());
+    }
+    let string = ns(url);
+    let owned = url.to_string();
+    // `openURL:` is the deprecated synchronous API and is only legal on
+    // the main thread. In particular, never let egui-winit repeat the call
+    // after this bridge has handled it: winit's iOS backend can't present a
+    // second browser request and older builds terminated on that path.
+    run_on_main(Box::new(move || unsafe {
         let app: *mut AnyObject = msg_send![cls(c"UIApplication"), sharedApplication];
         if app.is_null() {
-            return Err("UIApplication is unavailable".into());
+            note_url_error("UIApplication is unavailable; the sign-in code is still kept".into());
+            return;
         }
-        let string = ns(url);
         let url_obj: Option<Retained<AnyObject>> = msg_send![cls(c"NSURL"), URLWithString: &*string];
         let Some(url_obj) = url_obj else {
-            return Err(format!("invalid URL {url}"));
+            note_url_error(format!("invalid browser URL {owned}"));
+            return;
         };
-        let ok: bool = msg_send![app, openURL: &*url_obj];
-        if ok { Ok(()) } else { Err(format!("iOS refused to open {url}")) }
-    }
+        let options: *mut AnyObject = msg_send![cls(c"NSDictionary"), dictionary];
+        let failed = owned.clone();
+        let completion = RcBlock::new(move |success: bool| {
+            if !success {
+                note_url_error(format!("iOS couldn't open {failed}. Return to RusTudio and use “Open the page again”; your sign-in code is still valid."));
+            }
+        });
+        let _: () = msg_send![
+            app,
+            openURL: &*url_obj,
+            options: options,
+            completionHandler: RcBlock::as_ptr(&completion)
+        ];
+    }));
+    Ok(())
 }
 
 pub fn display_refresh_rate() -> Result<f32> {
@@ -127,6 +221,65 @@ pub fn display_refresh_rate() -> Result<f32> {
         let hz: i64 = msg_send![screen, maximumFramesPerSecond];
         Ok(hz as f32)
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct EdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+/// Asks UIKit for the key window's safe area on the main thread and returns
+/// the last completed reading in physical pixels, left/top/right/bottom.
+/// `None` means the window hasn't answered yet (not that its insets are 0).
+pub fn safe_area_px() -> Option<[i32; 4]> {
+    if !SAFE_AREA_REQUESTED.swap(true, Ordering::AcqRel) {
+        run_on_main(Box::new(|| unsafe {
+            let app: *mut AnyObject = msg_send![cls(c"UIApplication"), sharedApplication];
+            let mut window: *mut AnyObject = if app.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![app, keyWindow]
+            };
+            if window.is_null() && !app.is_null() {
+                let windows: *mut AnyObject = msg_send![app, windows];
+                if !windows.is_null() {
+                    window = msg_send![windows, firstObject];
+                }
+            }
+            if !window.is_null() {
+                let controller: *mut AnyObject = msg_send![window, rootViewController];
+                let view: *mut AnyObject = if controller.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    msg_send![controller, view]
+                };
+                if !view.is_null() {
+                    let insets: EdgeInsets = msg_send![view, safeAreaInsets];
+                    let screen: *mut AnyObject = msg_send![cls(c"UIScreen"), mainScreen];
+                    let scale: f64 = if screen.is_null() { 1.0 } else { msg_send![screen, scale] };
+                    let px = [insets.left, insets.top, insets.right, insets.bottom]
+                        .map(|v| (v.max(0.0) * scale).round().clamp(0.0, i32::MAX as f64) as i32);
+                    for (slot, value) in SAFE_AREA_PX.iter().zip(px) {
+                        slot.store(value, Ordering::Relaxed);
+                    }
+                    SAFE_AREA_READY.store(true, Ordering::Release);
+                }
+            }
+            SAFE_AREA_REQUESTED.store(false, Ordering::Release);
+        }));
+    }
+    SAFE_AREA_READY.load(Ordering::Acquire).then(|| {
+        [
+            SAFE_AREA_PX[0].load(Ordering::Relaxed),
+            SAFE_AREA_PX[1].load(Ordering::Relaxed),
+            SAFE_AREA_PX[2].load(Ordering::Relaxed),
+            SAFE_AREA_PX[3].load(Ordering::Relaxed),
+        ]
+    })
 }
 
 pub fn network_available() -> Result<bool> {
@@ -160,12 +313,6 @@ pub fn relaunch() -> Result<()> {
     Err("iOS apps are restarted by the user, not relaunched by the app".into())
 }
 
-/// Unused on iOS: the safe area comes from `UIView.safeAreaInsets`.
+/// Kept for source compatibility with the shared Android bridge.
+#[allow(dead_code)]
 pub type CutoutAnswer = Arc<Mutex<Option<Result<[i32; 4]>>>>;
-
-#[allow(dead_code)]
-fn _keep_c_void(_: *mut c_void) {}
-#[allow(dead_code)]
-fn _keep_point_size(p: NSPoint, s: NSSize) -> (NSPoint, NSSize) {
-    (p, s)
-}

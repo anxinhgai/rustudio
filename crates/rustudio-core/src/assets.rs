@@ -1720,6 +1720,17 @@ impl AssetStore {
         self.pending.contains(&a).then(|| "still downloading".to_string())
     }
 
+    /// Drops downloaded bytes after a system memory warning. The disk cache,
+    /// local asset store and Roblox remain sources for the same ids, and
+    /// downloads still in flight are untouched. Bytes already shared with a
+    /// decoder or another cache stay alive through their `Arc`.
+    pub fn trim_memory(&mut self) -> usize {
+        let bytes = self.memory.values().map(|b| b.len()).sum();
+        self.memory.clear();
+        self.memory.shrink_to_fit();
+        bytes
+    }
+
     /// Whether place content `id` may load now ([`place_content_allowed`]):
     /// callers with a cache keyed by id ask before looking in it.
     pub fn allows(&self, id: &str) -> bool {
@@ -2016,14 +2027,14 @@ impl MeshCache {
 
 /// RUSTUDIO_SYNC_DECODE=1 (and --fixed-dt) decodes in the requesting frame.
 /// Texture upload time per frame before further uploads wait a frame.
-const UPLOAD_BUDGET_MS: f32 = 6.0;
+const UPLOAD_BUDGET_MS: f32 = if cfg!(target_os = "ios") { 4.0 } else { 6.0 };
 
 /// Texture bytes (level 0 and mip chain) uploaded per frame before further
 /// uploads wait a frame. With the mip chains made on the decode workers an
 /// upload is only a copy, so the time budget alone let a map load push
 /// hundreds of MB through the upload staging memory in a few frames.
 /// RUSTUDIO_UPLOAD_BUDGET_MB overrides it (0: no byte budget).
-const UPLOAD_BUDGET_BYTES: usize = 16 << 20;
+const UPLOAD_BUDGET_BYTES: usize = if cfg!(target_os = "ios") { 8 << 20 } else { 16 << 20 };
 
 fn upload_budget_bytes() -> usize {
     static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2062,13 +2073,13 @@ pub struct LoadedTexture {
 }
 
 /// Released pixels kept around for the next composite that shares them.
-const LOOSE_PIXELS_BYTES: usize = 192 << 20;
+const LOOSE_PIXELS_BYTES: usize = if cfg!(target_os = "ios") { 32 << 20 } else { 192 << 20 };
 
 /// Maximum background decodes in flight + waiting to upload at once.
 /// Prevents large place loads (thousands of textures) from flooding the
 /// decode channel, blowing past `WAITING_LIMIT`'s 15 s timeout, spiking host
 /// RAM by 1+ GiB, and thrashing expired decode results in a loop.
-const MAX_INFLIGHT_DECODES: usize = 32;
+const MAX_INFLIGHT_DECODES: usize = if cfg!(target_os = "ios") { 8 } else { 32 };
 
 #[derive(Default)]
 pub struct TextureCache {
@@ -2287,6 +2298,32 @@ impl TextureCache {
         if self.loose_bytes > LOOSE_PIXELS_BYTES {
             self.evict_loose();
         }
+    }
+
+    /// Releases decoded pixels no composite has pinned after a memory
+    /// warning. GPU textures and in-flight decodes stay valid; a later
+    /// composite can decode the same source again.
+    pub fn trim_memory(&mut self) -> usize {
+        let ids: Vec<String> = self
+            .pixels
+            .keys()
+            .filter(|id| !self.pinned.contains(*id))
+            .cloned()
+            .collect();
+        let mut bytes = 0;
+        for id in ids {
+            bytes += self.pixels.remove(&id).map_or(0, |px| px.pixels.len());
+            self.last_wanted.remove(&id);
+        }
+        self.loose.retain(|id| self.pixels.contains_key(id));
+        self.loose_set.retain(|id| self.pixels.contains_key(id));
+        self.loose_bytes = self
+            .loose_set
+            .iter()
+            .filter_map(|id| self.pixels.get(id))
+            .map(|px| px.pixels.len())
+            .sum();
+        bytes
     }
 
     /// True when this frame has already spent its texture upload budget (used to

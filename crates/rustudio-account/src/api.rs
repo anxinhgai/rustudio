@@ -378,10 +378,11 @@ impl Client {
         })
     }
 
-    /// The display cache of the cookie the keyring holds now, if it is the
-    /// cached one (shown while the session is being checked).
+    /// The display cache of the active stored cookie, including the mobile
+    /// app-private fallback (shown while the session is being checked).
     pub fn cached_profile() -> Option<ProfileCache> {
-        ProfileCache::load(&session::keyring_cookie()?)
+        let (cookie, _) = session::load_cookie(false).ok().flatten()?;
+        ProfileCache::load(&cookie)
     }
 
     pub fn who(&self) -> String {
@@ -556,23 +557,32 @@ impl Client {
 
     /// Keeps this session as a saved account (account switching).
     pub fn remember_account(&self) -> Result<()> {
-        session::account_store(self.session.profile.id, &self.session.cookie())
+        session::account_store(self.session.profile.id, &self.session.cookie()).map_err(|e| {
+            eprintln!("[Warn] Roblox: this session is active, but could not be saved for account switching: {e}");
+            e
+        })
     }
 
     /// Signs in with a pasted `.ROBLOSECURITY` value: validated first, then
     /// made the active session and saved for switching.
     pub fn sign_in_with(config: AccountConfig, raw: &str) -> std::result::Result<Client, SignedOut> {
         let cookie = Cookie::new(raw).ok_or(SignedOut::NoCookie)?;
-        let c = Self::open_with(config, cookie, CookieSource::Keyring)?;
+        let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
         session::mark_file_seen();
-        if let Err(e) = session::keyring_store(&c.session.cookie()) {
-            // Android: the Keystore-backed store failing mustn't lose a
-            // session Roblox just accepted; it lasts until the app closes
-            // and the report says why it won't be there next time.
-            #[cfg(target_os = "android")]
-            eprintln!("[Warn] Roblox: signed in, but {e}; the session isn't kept for next time");
-            #[cfg(not(target_os = "android"))]
-            return Err(SignedOut::Rejected(format!("signed in, but {e}")));
+        match session::keyring_store(&c.session.cookie()) {
+            Ok(()) => c.source = session::active_cookie_source(),
+            Err(e) => {
+                // Authentication and persistence are separate outcomes. On
+                // a phone, a Keychain/Keystore refusal must never turn a
+                // session Roblox just accepted back into “Not signed in”.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    c.source = CookieSource::Memory;
+                    eprintln!("[Warn] Roblox: signed in, but {e}; the session lasts for this run only");
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                return Err(SignedOut::Rejected(format!("signed in, but {e}")));
+            }
         }
         let _ = c.remember_account();
         Ok(c)
@@ -582,15 +592,26 @@ impl Client {
     /// is checked with Roblox.
     pub fn switch_to(config: AccountConfig, user_id: u64) -> std::result::Result<Client, SignedOut> {
         let cookie = session::account_cookie(user_id).ok_or_else(|| {
-            SignedOut::Rejected("that account's saved session is gone from the login keyring; sign in to it again".into())
+            SignedOut::Rejected("that account's saved session is gone from its session store; sign in to it again".into())
         })?;
-        let c = Self::open_with(config, cookie, CookieSource::Keyring)?;
+        let mut c = Self::open_with(config, cookie, CookieSource::Keyring)?;
         if c.session.profile.id != user_id {
             return Err(SignedOut::Rejected("the saved session belongs to another account".into()));
         }
         session::mark_file_seen();
-        session::keyring_store(&c.session.cookie())
-            .map_err(|e| SignedOut::Rejected(format!("signed in, but {e}")))?;
+        match session::keyring_store(&c.session.cookie()) {
+            Ok(()) => c.source = session::active_cookie_source(),
+            Err(e) => {
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                {
+                    c.source = CookieSource::Memory;
+                    eprintln!("[Warn] Roblox: switched accounts, but {e}; the session lasts for this run only");
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                return Err(SignedOut::Rejected(format!("signed in, but {e}")));
+            }
+        }
+        let _ = c.remember_account();
         Ok(c)
     }
 

@@ -2907,6 +2907,14 @@ impl RustudioApp {
         let _frame_scope = rustudio_core::bench::scope("frame");
         rustudio_core::sim_clock::advance();
         let ctx = ui.ctx().clone();
+        // UIKit's warning arrives before iOS jetsams the process. Release
+        // recoverable asset bytes at the frame boundary; the document,
+        // renderer and in-flight loads all stay alive.
+        #[cfg(target_os = "ios")]
+        if crate::android::lifecycle::low_memory() {
+            let (assets, pixels) = self.ed.game.release_memory();
+            log::warn!("memory: released {} MB of asset bytes and {} MB of decoded pixels", assets >> 20, pixels >> 20);
+        }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         // The panels end above the soft keyboard while a field is typed in
         // — except a game's TextBox: the keyboard then lies over the
@@ -3566,6 +3574,11 @@ impl RustudioApp {
     /// the document's view through the edit camera; with --play the game,
     /// with every key going to it (game_keys).
     fn no_ui_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
+        #[cfg(target_os = "ios")]
+        if crate::android::lifecycle::low_memory() {
+            let (assets, pixels) = self.ed.game.release_memory();
+            log::warn!("memory: released {} MB of asset bytes and {} MB of decoded pixels", assets >> 20, pixels >> 20);
+        }
         let ed = &mut self.ed;
         {
             let _p = rustudio_core::bench::scope("scene_sync");

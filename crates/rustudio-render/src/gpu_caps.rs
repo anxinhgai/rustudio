@@ -193,8 +193,8 @@ impl GpuCaps {
         // bandwidth and a thermal budget: the first frames (shaders
         // compiling, the place loading) at the lowest level, and
         // Automatic climbs from there as the frame times allow.
-        if cfg!(target_os = "android") {
-            return Some("Android (a phone's GPU)".into());
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            return Some(format!("{} (a phone or tablet GPU)", std::env::consts::OS));
         }
         if old_intel(self.vendor, &self.name) {
             return Some("pre-Skylake Intel graphics".into());

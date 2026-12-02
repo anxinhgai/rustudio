@@ -92,146 +92,225 @@ impl Editor {
     /// Under the menus: run type, Play / Pause / Stop, the ribbon tabs in
     /// the middle, the account at the right (Studio's layout).
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
-        let mode = self.game.play.as_ref().map(|p| p.mode);
         let full = ui.max_rect();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
-            let mut picked = None;
-            let resp = egui::ComboBox::from_id_salt("run_type")
-                .width(80.0)
-                .selected_text(self.ui.run_type.label())
-                .show_ui(ui, |ui| {
-                    for t in RunType::ALL {
-                        let b = egui::Button::selectable(self.ui.run_type == t, t.label());
-                        let r = ui.add_enabled(t.available(), b);
-                        self.ui_rects.insert(run_type_key(t), r.rect);
-                        if r.clicked() {
-                            picked = Some(t);
-                        }
+        // A playing Client/Server switch needs about 100 more points. Use
+        // the compact rows before the centre interval can overlap either
+        // fixed group; never paint tabs over other controls.
+        let compact = full.width() < if self.game.play.is_some() { 1400.0 } else { 1200.0 };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+            if compact {
+                ui.horizontal(|ui| {
+                    // Keep the account reachable at the right edge. Only the
+                    // test controls scroll, so even a 320-point portrait
+                    // window doesn't put the two groups on top of each other.
+                    const ACCOUNT_POINTS: f32 = 136.0;
+                    let room = (ui.available_width() - ACCOUNT_POINTS - 8.0).max(64.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(room, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("compact_test_controls")
+                                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| self.studio_run_controls(ui));
+                                });
+                        },
+                    );
+                    self.studio_top_account(ui, false);
+                });
+                egui::ScrollArea::horizontal()
+                    .id_salt("compact_ribbon_tabs")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+                            self.studio_ribbon_tabs(ui);
+                            ui.separator();
+                            self.studio_integrations(ui);
+                        });
+                    });
+            } else {
+                ui.horizontal(|ui| {
+                    self.studio_run_controls(ui);
+                    self.studio_ribbon_tabs_centered(ui, full);
+                    self.studio_top_account(ui, true);
+                });
+            }
+        });
+    }
+
+    /// Run type, transport and the device simulator. On a compact screen
+    /// this is the only part of the top row that scrolls horizontally.
+    fn studio_run_controls(&mut self, ui: &mut egui::Ui) {
+        let mode = self.game.play.as_ref().map(|p| p.mode);
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 0.0);
+        let mut picked = None;
+        let resp = egui::ComboBox::from_id_salt("run_type")
+            .width(80.0)
+            .selected_text(self.ui.run_type.label())
+            .show_ui(ui, |ui| {
+                for t in RunType::ALL {
+                    let b = egui::Button::selectable(self.ui.run_type == t, t.label());
+                    let r = ui.add_enabled(t.available(), b);
+                    self.ui_rects.insert(run_type_key(t), r.rect);
+                    if r.clicked() {
+                        picked = Some(t);
                     }
-                })
-                .response;
-            self.ui_rects.insert("test.type", resp.rect);
-            if let Some(t) = picked {
-                self.ui.run_type = t;
-            }
-            let key = match self.ui.run_type {
-                RunType::Test => " (F5)",
-                RunType::Run => " (F8)",
-                _ => "",
+                }
+            })
+            .response;
+        self.ui_rects.insert("test.type", resp.rect);
+        if let Some(t) = picked {
+            self.ui.run_type = t;
+        }
+        let key = match self.ui.run_type {
+            RunType::Test => " (F5)",
+            RunType::Run => " (F8)",
+            _ => "",
+        };
+        let tip = format!("{}{key}", self.ui.run_type.label());
+        let resp = top_icon(ui, "player-play-filled", theme::ACCENT, mode.is_none()).on_hover_text(tip);
+        self.ui_rects.insert("test.play", resp.rect);
+        if mode.is_none() && resp.clicked() {
+            self.start_run(self.ui.run_type);
+        }
+        let resp = top_icon(ui, "player-pause-filled", theme::TEXT, false).on_hover_text("Pause: not in rustudio yet");
+        self.ui_rects.insert("test.pause", resp.rect);
+        let resp = top_icon(ui, "player-stop-filled", Color32::from_rgb(200, 60, 60), mode.is_some())
+            .on_hover_text("Stop (Shift+F5)");
+        self.ui_rects.insert("test.stop", resp.rect);
+        if mode.is_some() && resp.clicked() {
+            self.stop_play();
+        }
+        if let Some(showing) = self
+            .game
+            .play
+            .as_ref()
+            .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
+            .map(|p| p.showing)
+        {
+            use rustudio_engine::runtime::Side;
+            let is_server = showing == Side::Server;
+            let label = if is_server { "Server" } else { "Client" };
+            let fill = if is_server { Color32::from_rgb(38, 128, 72) } else { theme::PANEL_ALT };
+            let tip = if is_server {
+                "Current: Server — click to switch to Client (edits here update physics and replicate to Client)"
+            } else {
+                "Current: Client — click to switch to Server (edits on Server update physics and replicate to Client)"
             };
-            let tip = format!("{}{key}", self.ui.run_type.label());
-            let resp = top_icon(ui, "player-play-filled", theme::ACCENT, mode.is_none()).on_hover_text(tip);
-            self.ui_rects.insert("test.play", resp.rect);
-            if mode.is_none() && resp.clicked() {
-                self.start_run(self.ui.run_type);
+            let btn = egui::Button::new(
+                egui::RichText::new(format!("Current: {label}")).size(11.5).color(theme::TEXT),
+            )
+            .fill(fill)
+            .corner_radius(4.0);
+            let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
+            self.ui_rects.insert("test.client_server", resp.rect);
+            if resp.clicked() {
+                let next = if is_server { Side::Client } else { Side::Server };
+                self.show_play_side(next);
             }
-            let resp = top_icon(ui, "player-pause-filled", theme::TEXT, false).on_hover_text("Pause: not in rustudio yet");
-            self.ui_rects.insert("test.pause", resp.rect);
-            let resp = top_icon(ui, "player-stop-filled", Color32::from_rgb(200, 60, 60), mode.is_some())
-                .on_hover_text("Stop (Shift+F5)");
-            self.ui_rects.insert("test.stop", resp.rect);
-            if mode.is_some() && resp.clicked() {
-                self.stop_play();
-            }
-            if let Some(showing) = self
-                .game
-                .play
-                .as_ref()
-                .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
-                .map(|p| p.showing)
-            {
-                use rustudio_engine::runtime::Side;
-                let is_server = showing == Side::Server;
-                let label = if is_server { "Server" } else { "Client" };
-                let fill = if is_server {
-                    Color32::from_rgb(38, 128, 72)
-                } else {
-                    theme::PANEL_ALT
-                };
-                let tip = if is_server {
-                    "Current: Server — click to switch to Client (edits here update physics and replicate to Client)"
-                } else {
-                    "Current: Client — click to switch to Server (edits on Server update physics and replicate to Client)"
-                };
-                let btn = egui::Button::new(
-                    egui::RichText::new(format!("Current: {label}")).size(11.5).color(theme::TEXT),
-                )
-                .fill(fill)
-                .corner_radius(4.0);
-                let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
-                self.ui_rects.insert("test.client_server", resp.rect);
-                if resp.clicked() {
-                    let next = if is_server { Side::Client } else { Side::Server };
-                    self.show_play_side(next);
-                }
-            }
-            // Device Simulator (Test > Device Simulator; greyed during Play).
-            let (en, on) = self.action_state("device_simulator");
-            let color = if on == Some(true) { theme::ACCENT } else { theme::TEXT };
-            let resp = top_icon(ui, "device-mobile", color, en).on_hover_text("Device Simulator");
-            self.ui_rects.insert("test.device_simulator", resp.rect);
-            if en && resp.clicked() {
-                self.run_action("device_simulator");
-            }
+        }
+        let (en, on) = self.action_state("device_simulator");
+        let color = if on == Some(true) { theme::ACCENT } else { theme::TEXT };
+        let resp = top_icon(ui, "device-mobile", color, en).on_hover_text("Device Simulator");
+        self.ui_rects.insert("test.device_simulator", resp.rect);
+        if en && resp.clicked() {
+            self.run_action("device_simulator");
+        }
+    }
 
-            // The tabs, centred like Studio's.
-            let tab_w = 80.0;
-            let x0 = full.center().x - tab_w * 7.0 / 2.0;
-            let y = ui.min_rect().min.y;
-            for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
-                let r = Rect::from_min_size(egui::pos2(x0 + i as f32 * tab_w, y), egui::vec2(tab_w - 4.0, 24.0));
-                let resp = ui.interact(r, egui::Id::new(("ribbon_tab", i)), Sense::click());
-                let active = self.ui.tab == t;
-                let bg = if active {
-                    theme::ACTIVE_TAB
-                } else if resp.hovered() {
-                    theme::HOVER_BG
-                } else {
-                    Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(r, 4.0, bg);
-                let col = if active { theme::TEXT } else { theme::TEXT.gamma_multiply(0.75) };
-                let font = egui::FontId::proportional(13.0);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
-                self.ui_rects.insert(tab_rect_key(t), r);
-                if resp.clicked() {
-                    self.ui.tab = t;
-                }
-            }
-            let plus = Rect::from_min_size(egui::pos2(x0 + 6.0 * tab_w + 26.0, y), egui::vec2(24.0, 24.0));
-            let font = egui::FontId::proportional(15.0);
-            ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", font, theme::TEXT_DIM);
-            ui.interact(plus, egui::Id::new("ribbon_tab_add"), Sense::hover())
-                .on_hover_text("Custom tabs: not in rustudio yet");
+    /// The tabs in ordinary layout (the compact row can scroll them).
+    fn studio_ribbon_tabs(&mut self, ui: &mut egui::Ui) {
+        for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(76.0, 24.0), Sense::click());
+            self.paint_ribbon_tab(ui, i, t, r, resp);
+        }
+        let (plus, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
+        ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(15.0), theme::TEXT_DIM);
+        ui.interact(plus, egui::Id::new("ribbon_tab_add"), Sense::hover())
+            .on_hover_text("Custom tabs: not in rustudio yet");
+    }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-                // The account: a round button and its menu (Add Account, Log Out).
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                let signed = self.game.account.signed_in();
-                let fill = if signed { theme::ACCENT.gamma_multiply(0.8) } else { theme::PANEL_ALT };
-                ui.painter().circle_filled(r.center(), 12.0, fill);
-                rustudio_engine::ti::paint(ui.painter(), r.shrink(5.0), "user", theme::TEXT);
-                self.ui_rects.insert("account", r);
-                let resp = resp.on_hover_text(self.game.account.status_short());
-                if resp.clicked() {
-                    self.game.account.open = !self.game.account.open;
-                    self.game.account.adding = false;
-                }
-                top_icon(ui, "bell", theme::TEXT, false).on_hover_text("Notifications: not in rustudio yet");
-                let tc = match (&self.game.doc.cloud, &self.cloud.status) {
-                    (Some(o), Some((u, s))) if *u == o.universe_id => s.describe(),
-                    _ => "Open a Team Create place to see its live collaborators".into(),
-                };
-                if top_icon(ui, "users-group", theme::TEXT, false).on_hover_text(tc).clicked() {self.cloud.live_collaborators_open=true;}
-                top_icon(ui, "share", theme::TEXT, false).on_hover_text("Share: not in rustudio yet");
-                if ui.button("Collaborate").clicked() {self.cloud.live_collaborators_open=true;}
-                // (right to left: the MCP button sits left of Collaborate)
-                self.mcp_top_button(ui);
-                // (and File Sync left of MCP)
-                self.file_sync_top_button(ui);
-            });
+    fn paint_ribbon_tab(&mut self, ui: &mut egui::Ui, i: usize, t: RibbonTab, r: Rect, resp: egui::Response) {
+        let active = self.ui.tab == t;
+        let bg = if active {
+            theme::ACTIVE_TAB
+        } else if resp.hovered() {
+            theme::HOVER_BG
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(r, 4.0, bg);
+        let col = if active { theme::TEXT } else { theme::TEXT.gamma_multiply(0.75) };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), egui::FontId::proportional(13.0), col);
+        self.ui_rects.insert(tab_rect_key(t), r);
+        if resp.clicked() {
+            self.ui.tab = t;
+        }
+    }
+
+    /// Wide desktop layout: centre the tabs only inside the interval left
+    /// between the test controls and the right-hand buttons. Both bounds
+    /// are explicit, so a long translation or playing state can't overlap.
+    fn studio_ribbon_tabs_centered(&mut self, ui: &mut egui::Ui, full: Rect) {
+        const TAB_W: f32 = 80.0;
+        const RIGHT: f32 = 390.0;
+        let total = TAB_W * RibbonTab::ALL.len() as f32 + 28.0;
+        let left = ui.cursor().min.x + 8.0;
+        let latest = (full.max.x - RIGHT - total).max(left);
+        let x0 = (full.center().x - total / 2.0).clamp(left, latest);
+        let y = ui.min_rect().min.y;
+        for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
+            let r = Rect::from_min_size(egui::pos2(x0 + i as f32 * TAB_W, y), egui::vec2(TAB_W - 4.0, 24.0));
+            let resp = ui.interact(r, egui::Id::new(("ribbon_tab", i)), Sense::click());
+            self.paint_ribbon_tab(ui, i, t, r, resp);
+        }
+        let plus = Rect::from_min_size(egui::pos2(x0 + RibbonTab::ALL.len() as f32 * TAB_W + 4.0, y), egui::vec2(24.0, 24.0));
+        ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(15.0), theme::TEXT_DIM);
+        ui.interact(plus, egui::Id::new("ribbon_tab_add"), Sense::hover())
+            .on_hover_text("Custom tabs: not in rustudio yet");
+    }
+
+    fn studio_integrations(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Collaborate").clicked() {
+            self.cloud.live_collaborators_open = true;
+        }
+        self.mcp_top_button(ui);
+        self.file_sync_top_button(ui);
+    }
+
+    /// Account and notification controls. Integrations move to the compact
+    /// scroll row, but none of them is removed or disabled for layout.
+    fn studio_top_account(&mut self, ui: &mut egui::Ui, integrations: bool) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            let signed = self.game.account.signed_in();
+            let fill = if signed { theme::ACCENT.gamma_multiply(0.8) } else { theme::PANEL_ALT };
+            ui.painter().circle_filled(r.center(), 12.0, fill);
+            rustudio_engine::ti::paint(ui.painter(), r.shrink(5.0), "user", theme::TEXT);
+            self.ui_rects.insert("account", r);
+            let resp = resp.on_hover_text(self.game.account.status_short());
+            if resp.clicked() {
+                self.game.account.open = !self.game.account.open;
+                self.game.account.adding = false;
+            }
+            top_icon(ui, "bell", theme::TEXT, false).on_hover_text("Notifications: not in rustudio yet");
+            let tc = match (&self.game.doc.cloud, &self.cloud.status) {
+                (Some(o), Some((u, s))) if *u == o.universe_id => s.describe(),
+                _ => "Open a Team Create place to see its live collaborators".into(),
+            };
+            if top_icon(ui, "users-group", theme::TEXT, false).on_hover_text(tc).clicked() {
+                self.cloud.live_collaborators_open = true;
+            }
+            top_icon(ui, "share", theme::TEXT, false).on_hover_text("Share: not in rustudio yet");
+            if integrations {
+                self.studio_integrations(ui);
+            }
         });
     }
 
