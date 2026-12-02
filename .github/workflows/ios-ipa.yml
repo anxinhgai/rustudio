@@ -1,6 +1,10 @@
 name: iOS IPA
 
 on:
+  push:
+    # Arena branches are short-lived build branches; GitHub only exposes a
+    # brand-new workflow_dispatch workflow after it reaches the default branch.
+    branches: ['arena/**']
   workflow_dispatch:
 
 permissions:
