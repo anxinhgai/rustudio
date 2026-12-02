@@ -102,6 +102,11 @@ pub fn current() -> Option<&'static wgpu::PipelineCache> {
     Some(&c.cache)
 }
 
+/// Pipeline descriptors handed a cache so far in this process.
+pub fn made() -> u64 {
+    MADE.load(Ordering::Relaxed)
+}
+
 /// Writes the blob when pipelines were made since the last write and none
 /// for the last two seconds (a set is built in a burst; one write covers
 /// it), or at once with `force`. Cheap otherwise: called once a frame.

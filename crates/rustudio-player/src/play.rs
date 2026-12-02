@@ -1334,6 +1334,51 @@ impl Game {
         }
     }
 
+    /// The local player leaves the server, as in Roblox: CharacterRemoving
+    /// and the character goes, PlayerRemoving(player, reason), then the
+    /// Player leaves Players. (A kick; Stop, where Studio closes the client.)
+    pub(crate) fn player_leaves(&mut self, reason: &str) {
+        let Some(player) = self.play.as_ref().map(|s| s.player).filter(|p| p.is_some()) else {
+            return;
+        };
+        let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
+        if let Some(m) = model {
+            self.fire_character_removing(m);
+        }
+        let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+        self.with_side(Side::Server, |rt, _, _| {
+            if let Some(ps) = players {
+                let reason = rt
+                    .lua
+                    .load(format!("return Enum.PlayerExitReason.{reason}"))
+                    .eval::<Value>()
+                    .unwrap_or(Value::Nil);
+                rt.fire(ps, "PlayerRemoving", vec![rt.inst(player), reason]);
+                rt.dispatch();
+            }
+            let leave = rt
+                .lua
+                .load("return function(p) local c = p.Character if c then p.Character = nil c:Destroy() end p.Parent = nil end")
+                .set_name("=rustudio.player_leaves")
+                .eval::<mlua::Function>();
+            if let Ok(f) = leave {
+                let left = rustudio_engine::runtime::security::with_main_identity(
+                    &rt.lua,
+                    rustudio_engine::runtime::security::CORE,
+                    || f.call::<()>(rt.inst(player)),
+                );
+                if let Err(e) = left {
+                    rt.report_error(&e);
+                }
+                rt.dispatch();
+            }
+        });
+        // The session stops driving the character it no longer has.
+        if let Some(s) = self.play.as_mut() {
+            s.character = None;
+        }
+    }
+
     /// Players.PlayerRemoving when Play stops (the player leaves the server),
     /// with one dispatch so handlers run before the session goes.
     fn fire_player_removing(&mut self) {

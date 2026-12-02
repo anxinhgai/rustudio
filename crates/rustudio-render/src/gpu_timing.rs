@@ -28,20 +28,27 @@ fn benchmark_enabled() -> bool {
 }
 
 static AUTOMATIC: AtomicBool = AtomicBool::new(false);
+/// A periodic frame report wants every span.
+static DETAILED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_automatic(enabled: bool) {
     AUTOMATIC.store(enabled, Ordering::Relaxed);
 }
 
+/// Time every labelled span for a native frame report.
+pub fn set_detailed(enabled: bool) {
+    DETAILED.store(enabled, Ordering::Relaxed);
+}
+
 /// Whether GPU spans are timed now (`end_frame` does nothing otherwise).
 pub fn on() -> bool {
-    benchmark_enabled() || AUTOMATIC.load(Ordering::Relaxed) || rustudio_core::profiler::gpu_wanted()
+    benchmark_enabled() || AUTOMATIC.load(Ordering::Relaxed) || DETAILED.load(Ordering::Relaxed) || rustudio_core::profiler::gpu_wanted()
 }
 
 /// Every labelled span is timed (the bench or the profiler wants them), not
 /// only the scene span automatic quality reads.
 fn detailed() -> bool {
-    benchmark_enabled() || rustudio_core::profiler::gpu_wanted()
+    benchmark_enabled() || DETAILED.load(Ordering::Relaxed) || rustudio_core::profiler::gpu_wanted()
 }
 
 /// Keep timestamp queries available if Automatic is selected after startup.
