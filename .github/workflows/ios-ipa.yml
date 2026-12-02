@@ -1,0 +1,74 @@
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  build:
+    name: Build arm64 IPA
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-ipa
+
+      - name: Check Apple build tools
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          rustc --version
+          cargo --version
+
+      - name: Build and package IPA
+        run: bash tools/ios/build-ipa.sh --release
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          ipa=$(find target/ios -maxdepth 1 -name 'RusTudio-*-ios.ipa' -print -quit)
+          test -n "$ipa"
+          unzip -t "$ipa"
+
+          check_dir="$RUNNER_TEMP/ipa-check"
+          rm -rf "$check_dir"
+          mkdir -p "$check_dir"
+          unzip -q "$ipa" -d "$check_dir"
+          app="$check_dir/Payload/rustudio.app"
+          binary="$app/rustudio"
+
+          test -x "$binary"
+          test -f "$app/api-dump.json"
+          test -d "$app/plugins"
+          plutil -lint "$app/Info.plist"
+          lipo -info "$binary"
+          lipo -info "$binary" | grep -q arm64
+          codesign --verify --strict --verbose=2 "$app"
+          shasum -a 256 "$ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: RusTudio-iOS-arm64
+          path: target/ios/RusTudio-*-ios.ipa
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,23 @@
+[package]
+name = "rustudio-ios"
+description = "iOS executable for rustudio — TrollStore/roothide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "rustudio"
+path = "src/main.rs"
+
+[dependencies]
+rustudio = { path = "../.." }
+log = "0.4"
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "default_fonts"] }
+
+# iOS only: UIKit bridge for early init (orientation lock, keyboard observer)
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication"] }
+block2 = "0.6"
