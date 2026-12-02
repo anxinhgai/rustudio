@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_foundation::{NSRect, NSString};
 use objc2_ui_kit::UIEdgeInsets;
@@ -198,8 +198,8 @@ pub fn open_url(url: &str) -> Result<()> {
         };
         let options: *mut AnyObject = msg_send![cls(c"NSDictionary"), dictionary];
         let failed = owned.clone();
-        let completion = RcBlock::new(move |success: bool| {
-            if !success {
+        let completion = RcBlock::new(move |success: Bool| {
+            if !success.as_bool() {
                 note_url_error(format!("iOS couldn't open {failed}. Return to RusTudio and use “Open the page again”; your sign-in code is still valid."));
             }
         });
