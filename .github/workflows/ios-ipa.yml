@@ -33,10 +33,10 @@ jobs:
           key: ios-desktop-check
       - name: Install Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
-      - name: Test account/session storage
-        run: bash tools/ci/run-and-annotate.sh 'Account tests' cargo test -p rustudio-account --locked
       - name: Check all desktop targets
         run: bash tools/ci/run-and-annotate.sh 'Desktop check' cargo check --workspace --all-targets --locked
+      - name: Test account/session storage
+        run: bash tools/ci/run-and-annotate.sh 'Account tests' cargo test -p rustudio-account --locked
 
   build:
     name: Build arm64 IPA
