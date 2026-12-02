@@ -1,2 +1,0 @@
-# rustudio
-ZEPHYS repository
