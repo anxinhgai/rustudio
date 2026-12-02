@@ -235,7 +235,7 @@ impl Editor {
             .on_hover_text("Custom tabs: not in rustudio yet");
     }
 
-    fn paint_ribbon_tab(&mut self, ui: &mut egui::Ui, i: usize, t: RibbonTab, r: Rect, resp: egui::Response) {
+    fn paint_ribbon_tab(&mut self, ui: &mut egui::Ui, _i: usize, t: RibbonTab, r: Rect, resp: egui::Response) {
         let active = self.ui.tab == t;
         let bg = if active {
             theme::ACTIVE_TAB

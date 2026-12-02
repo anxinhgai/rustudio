@@ -10,6 +10,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{class, msg_send};
 use objc2_foundation::{NSRect, NSString};
+use objc2_ui_kit::UIEdgeInsets;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type KeyboardAnswer = Arc<Mutex<Option<Result<i32>>>>;
@@ -223,15 +224,6 @@ pub fn display_refresh_rate() -> Result<f32> {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct EdgeInsets {
-    top: f64,
-    left: f64,
-    bottom: f64,
-    right: f64,
-}
-
 /// Asks UIKit for the key window's safe area on the main thread and returns
 /// the last completed reading in physical pixels, left/top/right/bottom.
 /// `None` means the window hasn't answered yet (not that its insets are 0).
@@ -258,7 +250,7 @@ pub fn safe_area_px() -> Option<[i32; 4]> {
                     msg_send![controller, view]
                 };
                 if !view.is_null() {
-                    let insets: EdgeInsets = msg_send![view, safeAreaInsets];
+                    let insets: UIEdgeInsets = msg_send![view, safeAreaInsets];
                     let screen: *mut AnyObject = msg_send![cls(c"UIScreen"), mainScreen];
                     let scale: f64 = if screen.is_null() { 1.0 } else { msg_send![screen, scale] };
                     let px = [insets.left, insets.top, insets.right, insets.bottom]
