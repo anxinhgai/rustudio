@@ -46,7 +46,32 @@ jobs:
           cargo --version
 
       - name: Build and package IPA
-        run: bash tools/ios/build-ipa.sh --release
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/ios-build.log"
+          bash tools/ios/build-ipa.sh --release 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          if [[ $status -ne 0 ]]; then
+            {
+              echo '## iOS arm64 build failed'
+              echo '```text'
+              tail -n 240 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            # Arena can reach the Checks API but not the signed Actions log
+            # archive host. Keep the exact compiler diagnostics in an
+            # annotation as well, rather than leaving only "exit code 101".
+            python3 - "$log" <<'PY'
+          import pathlib, sys
+          lines = pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()
+          hits = [i for i, line in enumerate(lines) if line.startswith("error[") or line.startswith("error:") or "error: could not compile" in line]
+          start = max(0, (hits[-1] if hits else len(lines) - 1) - 45)
+          detail = "\n".join(lines[start:])[-7500:]
+          detail = detail.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print("::error::" + detail)
+          PY
+            exit "$status"
+          fi
 
       - name: Verify IPA
         run: |
