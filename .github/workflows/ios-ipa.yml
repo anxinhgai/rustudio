@@ -21,8 +21,43 @@ env:
   IPHONEOS_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
+  # One-shot repair for the unrelated-history merge. Cargo features and
+  # optional target dependencies changed on both sides; generate the lock
+  # with Cargo itself, push it to this same branch, then let the new push run
+  # the real checks. The stale SHA never builds or publishes an IPA.
+  lockfile:
+    name: Regenerate merged lockfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      updated: ${{ steps.lock.outputs.updated }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - id: lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo generate-lockfile
+          if git diff --quiet -- Cargo.lock; then
+            echo 'updated=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'updated=true' >> "$GITHUB_OUTPUT"
+          if [[ "${{ github.event_name }}" != push ]]; then
+            echo '::error::Cargo.lock is stale; run cargo generate-lockfile'
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Cargo.lock
+          git commit -m 'Regenerate lockfile after v0.8.0 merge'
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
   check:
     name: Account tests and desktop check
+    needs: lockfile
+    if: needs.lockfile.outputs.updated == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -34,12 +69,14 @@ jobs:
       - name: Install Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev
       - name: Test account/session storage
-        run: cargo test -p rustudio-account --locked
+        run: bash tools/ci/run-and-annotate.sh 'Account tests' cargo test -p rustudio-account --locked
       - name: Check all desktop targets
-        run: cargo check --workspace --all-targets --locked
+        run: bash tools/ci/run-and-annotate.sh 'Desktop check' cargo check --workspace --all-targets --locked
 
   build:
     name: Build arm64 IPA
+    needs: lockfile
+    if: needs.lockfile.outputs.updated == 'false'
     runs-on: macos-15
     timeout-minutes: 180
 
