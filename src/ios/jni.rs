@@ -179,7 +179,6 @@ pub fn open_url(url: &str) -> Result<()> {
     if url.trim().is_empty() {
         return Err("the browser URL is empty".into());
     }
-    let string = ns(url);
     let owned = url.to_string();
     // `openURL:` is the deprecated synchronous API and is only legal on
     // the main thread. In particular, never let egui-winit repeat the call
@@ -191,6 +190,9 @@ pub fn open_url(url: &str) -> Result<()> {
             note_url_error("UIApplication is unavailable; the sign-in code is still kept".into());
             return;
         }
+        // Foundation objects are created on the thread that uses them;
+        // Retained<NSString> is deliberately not Send across the dispatcher.
+        let string = ns(&owned);
         let url_obj: Option<Retained<AnyObject>> = msg_send![cls(c"NSURL"), URLWithString: &*string];
         let Some(url_obj) = url_obj else {
             note_url_error(format!("invalid browser URL {owned}"));
