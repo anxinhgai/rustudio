@@ -483,6 +483,15 @@ fn read_cookie_file(path: &Path) -> Result<Option<Cookie>> {
 /// with the same file lost to whatever the keyring held (the file was seen),
 /// and silently signed in as the keyring's account instead.
 pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
+    load_cookie_from(allow_file, &cookie_file(), std::env::var_os("RUSTUDIO_COOKIE_FILE").is_some())
+}
+
+/// `load_cookie` with the cookie file at `file`, `explicit` when the run
+/// named it. An explicit file is never imported into the active account.
+fn load_cookie_from(allow_file: bool, file: &Path, explicit: bool) -> Result<Option<(Cookie, CookieSource)>> {
+    if explicit {
+        return explicit_cookie(file);
+    }
     let active = active_secret();
     if !allow_file {
         return Ok(active);
@@ -492,11 +501,11 @@ pub fn load_cookie(allow_file: bool) -> Result<Option<(Cookie, CookieSource)>> {
         Err(e) if active.is_none() => return Err(e),
         Err(_) => None,
     };
-    match (active, file) {
-        (Some((k, source)), Some(f)) if k.0 == f.0 || file_seen(&f) => Ok(Some((k, source))),
+    match (active, from_file) {
+        (Some((k, source)), Some(f)) if k.0 == f.0 || file_seen(file, &f) => Ok(Some((k, source))),
         (_, Some(f)) => {
             let imported = keyring_store(&f).is_ok();
-            mark_seen(&f);
+            mark_seen(file, &f);
             let source = if imported && matches!(active_cookie_source(), CookieSource::PrivateFile) {
                 CookieSource::PrivateFile
             } else {
