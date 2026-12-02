@@ -4,8 +4,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const EVERY: Duration = Duration::from_secs(1);
-const STEP_UP_MB: u64 = 256;
-const STEP_DOWN_MB: u64 = 512;
+// Catch growth while a large place is loading, not only after another
+// quarter-gigabyte has been retained (which may be after iOS jetsam).
+const STEP_UP_MB: u64 = 64;
+const STEP_DOWN_MB: u64 = 256;
 
 struct Watch {
     read: Instant,

@@ -3075,11 +3075,13 @@ impl Renderer {
         let slab_mb = slabs as u64 * (SLAB_VERTEX_BYTES + SLAB_INDEX_BYTES) >> 20;
         let mesh_bytes: u64 = self.meshes.iter().map(|m| m.count as u64 * 4).sum();
         format!(
-            "render: {} meshes ({} slabs, {slab_mb} MB; {} MB of corners), {} textures, {} items ({} per frame), static {} instances (cap {}), per-frame cap {}, {} rebuilds, {} draw calls",
+            "render: {} meshes ({} slabs, {slab_mb} MB; {} MB of corners), {} textures ({} / {} MiB part VRAM), {} items ({} per frame), static {} instances (cap {}), per-frame cap {}, {} rebuilds, {} draw calls",
             self.meshes.len(),
             slabs,
             mesh_bytes >> 20,
-            self.textures.len(),
+            self.texture_slot_bytes.iter().filter(|bytes| **bytes > 0).count(),
+            self.texture_vram_bytes >> 20,
+            self.texture_vram_budget >> 20,
             self.items.len(),
             self.per_frame.len(),
             self.stats.static_instances,
@@ -3924,7 +3926,7 @@ impl Renderer {
         // gives up after 1 s ("Could not lock adapter context").
         let warm_env = std::env::var("RUSTUDIO_SHADER_WARMUP").ok();
         let warm_off = warm_env.as_deref() == Some("0") || std::env::var_os("RUSTUDIO_NO_PIPELINE_PREBUILD").is_some();
-        let warm_full = !warm_off && (cfg!(target_os = "android") || warm_env.is_some());
+        let warm_full = !warm_off && (cfg!(any(target_os = "android", target_os = "ios")) || warm_env.is_some());
         if startup_samples(&r.caps) != 1 && !warm_off && (warm_full || one_sample_likely) {
             // The sets in the order the session needs them: one sample when
             // likely (a weak GPU's Automatic levels, Low detail), then the
@@ -4158,6 +4160,23 @@ impl Renderer {
         drop(data);
         buf.unmap();
         Some((w, h, out))
+    }
+
+    /// Replaces every loaded part texture with slot 0 (white), preserving the
+    /// slot count so existing `PartDraw`s remain valid until the caller bumps
+    /// its asset generation and synchronizes them. Returns estimated bytes
+    /// released. Used only for a system memory warning, not ordinary frames.
+    pub fn release_cached_textures(&mut self) -> usize {
+        let Some(white) = self.textures.first().cloned() else { return 0 };
+        let before = self.texture_vram_bytes;
+        for index in 1..self.textures.len() {
+            self.textures[index] = white.clone();
+            self.texture_slot_bytes[index] = 0;
+        }
+        self.texture_vram_bytes = self.texture_slot_bytes.first().copied().unwrap_or(0);
+        self.pending_upload_bytes = 0;
+        self.texture_budget_warned = false;
+        before.saturating_sub(self.texture_vram_bytes)
     }
 
     /// Uploads an RGBA8 (sRGB) image; returns its index for [`PartDraw::texture`].

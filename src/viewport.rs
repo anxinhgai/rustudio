@@ -339,16 +339,21 @@ impl Editor {
     }
 
     fn handle_at(&self, handles: &[(Handle, Vec<Pos2>)], p: Pos2) -> Option<Handle> {
+        let hit_px = if cfg!(any(target_os = "android", target_os = "ios")) {
+            mech::GIZMO_HIT_PX.max(20.0)
+        } else {
+            mech::GIZMO_HIT_PX
+        };
         let mut best: Option<(f32, Handle)> = None;
         for (h, pts) in handles {
             let d = match h.tool {
-                Tool::Scale => (pts[1] - p).length() - 4.0,
+                Tool::Scale => (pts[1] - p).length() - if cfg!(any(target_os = "android", target_os = "ios")) { 8.0 } else { 4.0 },
                 _ => pts
                     .windows(2)
                     .map(|w| dist_to_segment(p, w[0], w[1]))
                     .fold(f32::MAX, f32::min),
             };
-            if d < mech::GIZMO_HIT_PX && best.is_none_or(|(bd, _)| d < bd) {
+            if d < hit_px && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, *h));
             }
         }

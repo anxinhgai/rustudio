@@ -78,6 +78,24 @@ pub fn take_url_error() -> Option<String> {
     URL_ERROR.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+/// Resigns the current text responder on UIKit's main thread. This is the
+/// native counterpart of `ViewportCommand::IMEAllowed(false)`: sending both
+/// avoids a keyboard left visible when a field already surrendered focus.
+pub fn hide_keyboard() {
+    run_on_main(|| {
+        unsafe {
+            let app: *mut AnyObject = msg_send![cls(c"UIApplication"), sharedApplication];
+            if app.is_null() {
+                return;
+            }
+            let window: *mut AnyObject = msg_send![app, keyWindow];
+            if !window.is_null() {
+                let _: Bool = msg_send![window, endEditing: true];
+            }
+        }
+    });
+}
+
 /// Installs the keyboard and memory-warning observers. Safe to call once at start.
 pub fn install() {
     use std::sync::Once;
@@ -107,7 +125,17 @@ fn install_observers() {
             let rect: NSRect = msg_send![value, CGRectValue];
             let screen: *mut AnyObject = msg_send![cls(c"UIScreen"), mainScreen];
             let scale: f64 = if screen.is_null() { 1.0 } else { msg_send![screen, scale] };
-            let px = (rect.size.height * scale).round() as i32;
+            // The notification's frame is in screen coordinates. Its height
+            // alone also counts an off-screen keyboard during dismissal (and
+            // a floating keyboard), leaving a phantom inset over the view.
+            let bounds: NSRect = if screen.is_null() { rect } else { msg_send![screen, bounds] };
+            let overlap = if screen.is_null() {
+                rect.size.height
+            } else {
+                (bounds.origin.y + bounds.size.height - rect.origin.y)
+                    .clamp(0.0, bounds.size.height)
+            };
+            let px = (overlap * scale).round() as i32;
             KEYBOARD_PX.store(px.max(0), Ordering::Relaxed);
         }
     });

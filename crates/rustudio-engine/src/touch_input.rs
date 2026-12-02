@@ -780,9 +780,10 @@ impl Touch {
 }
 
 /// Whether the game gets the fingers (touch identity: the module doc,
-/// src/play_game.rs "Fingers in Play"): on Android unless `RUSTUDIO_TOUCH=0`,
-/// elsewhere with `RUSTUDIO_TOUCH=1` (a touch-screen laptop; the game then
-/// reports UserInputService.TouchEnabled and PreferredInput Touch too).
+/// src/play_game.rs "Fingers in Play"): on Android and iOS unless
+/// `RUSTUDIO_TOUCH=0`, elsewhere with `RUSTUDIO_TOUCH=1` (a touch-screen
+/// laptop; the game then reports UserInputService.TouchEnabled and
+/// PreferredInput Touch too).
 pub fn game_touch() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_GAME_TOUCH.with(|c| c.get()) {
@@ -792,7 +793,7 @@ pub fn game_touch() -> bool {
     *ON.get_or_init(|| match std::env::var("RUSTUDIO_TOUCH").as_deref() {
         Ok("0") | Ok("off") | Ok("false") => false,
         Ok("1") | Ok("on") | Ok("true") => true,
-        _ => cfg!(target_os = "android"),
+        _ => cfg!(any(target_os = "android", target_os = "ios")),
     })
 }
 

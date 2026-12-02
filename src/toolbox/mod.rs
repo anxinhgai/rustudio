@@ -441,6 +441,16 @@ impl Toolbox {
             return;
         }
         let req = r.clone();
+        log::info!(
+            target: "rustudio::toolbox",
+            "list request {:?}/{:?}, page {}, user {}, query {:?}, category {:?}",
+            req.source,
+            req.kind,
+            l.pages + 1,
+            self.user_id,
+            req.query,
+            req.category_path,
+        );
         self.pool.run(move |h| {
             let result = api::fetch_page(h, &req, cursor.as_deref(), &|| false);
             Some(Msg::Page { req, cursor, result })
@@ -644,6 +654,16 @@ impl Toolbox {
                     l.loading = false;
                     match result {
                         Ok(p) => {
+                            log::info!(
+                                target: "rustudio::toolbox",
+                                "list reply {:?}/{:?}: {} ids, {} details, total {:?}, more {}",
+                                req.source,
+                                req.kind,
+                                p.ids.len(),
+                                p.assets.len(),
+                                p.total,
+                                p.next.is_some(),
+                            );
                             l.pages += 1;
                             for a in p.assets {
                                 match self.assets.get_mut(&a.id) {
@@ -670,7 +690,10 @@ impl Toolbox {
                                 l.corrected = p.corrected;
                             }
                         }
-                        Err(e) => l.error = Some(e),
+                        Err(e) => {
+                            log::warn!(target: "rustudio::toolbox", "list failed {:?}/{:?}: {}", req.source, req.kind, e.describe());
+                            l.error = Some(e);
+                        }
                     }
                 }
                 Msg::Suggest { key, current, others } => self.accept_suggestions(key, &current, &others),

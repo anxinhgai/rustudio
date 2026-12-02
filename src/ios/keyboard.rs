@@ -197,6 +197,9 @@ fn soft_input(ctx: &egui::Context, show: bool) {
     // responder (and shows the software keyboard); resigning hides it.
     ctx.send_viewport_cmd(egui::ViewportCommand::IMEAllowed(show));
     if !show {
+        // winit's IME command is not guaranteed to resign a responder that
+        // UIKit kept from the previous field. Do both, on the main thread.
+        super::jni::hide_keyboard();
         super::system_bars::keyboard_closed();
     }
 }

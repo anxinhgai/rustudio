@@ -173,7 +173,10 @@ impl GpuCaps {
     /// Starting maximum dimension for uploaded part textures before budget
     /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
     pub fn initial_texture_max_dim(&self) -> u32 {
-        if self.is_low_vram() {
+        if cfg!(any(target_os = "android", target_os = "ios")) || self.is_low_vram() {
+            // A phone shares one memory heap with the driver and the app.
+            // 512 px still covers the UI's ordinary images without letting a
+            // single 2K/4K decal reserve tens of MiB including its mip chain.
             512
         } else {
             u32::MAX
@@ -220,6 +223,12 @@ pub(crate) fn texture_vram_budget_for(
     weak: bool,
 ) -> usize {
     const MIB: u64 = 1024 * 1024;
+    // wgpu does not report a separate VRAM size for Apple/phone tilers.
+    // Their textures, meshes, render targets and the process all occupy the
+    // same memory, so the desktop's weak-GPU 384 MiB allowance is too high.
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return (192 * MIB) as usize;
+    }
     let bytes = match vram_bytes {
         Some(v) if device_type == wgpu::DeviceType::DiscreteGpu => {
             // Keep headroom for GUI/FX textures, render targets, shadow maps,
@@ -247,6 +256,9 @@ pub(crate) fn gui_vram_budget_for(
     weak: bool,
 ) -> usize {
     const MIB: u64 = 1024 * 1024;
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return (96 * MIB) as usize;
+    }
     let bytes = match vram_bytes {
         Some(v) if device_type == wgpu::DeviceType::DiscreteGpu => {
             // 2 GiB -> 256 MiB, 4 GiB -> 512 MiB, 8 GiB -> 1024 MiB, 16 GiB -> 2048 MiB.
@@ -292,7 +304,7 @@ pub fn world_gui_mips_budget() -> usize {
         return usize::MAX;
     }
     let budget = (b / 2).max(64 * 1024 * 1024);
-    if cfg!(target_os = "android") && std::env::var_os("RUSTUDIO_GUI_VRAM_MB").is_none() {
+    if cfg!(any(target_os = "android", target_os = "ios")) && std::env::var_os("RUSTUDIO_GUI_VRAM_MB").is_none() {
         return budget.min(64 * 1024 * 1024);
     }
     budget

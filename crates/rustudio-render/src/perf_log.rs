@@ -35,7 +35,7 @@ fn say(line: String) {
     #[cfg(target_os = "android")]
     log::info!("{line}");
     #[cfg(not(target_os = "android"))]
-    eprintln!("{line}");
+    log::info!("{line}");
 }
 
 #[derive(Default)]

@@ -2073,13 +2073,13 @@ pub struct LoadedTexture {
 }
 
 /// Released pixels kept around for the next composite that shares them.
-const LOOSE_PIXELS_BYTES: usize = if cfg!(target_os = "ios") { 32 << 20 } else { 192 << 20 };
+const LOOSE_PIXELS_BYTES: usize = if cfg!(target_os = "ios") { 16 << 20 } else { 192 << 20 };
 
 /// Maximum background decodes in flight + waiting to upload at once.
 /// Prevents large place loads (thousands of textures) from flooding the
 /// decode channel, blowing past `WAITING_LIMIT`'s 15 s timeout, spiking host
 /// RAM by 1+ GiB, and thrashing expired decode results in a loop.
-const MAX_INFLIGHT_DECODES: usize = if cfg!(target_os = "ios") { 8 } else { 32 };
+const MAX_INFLIGHT_DECODES: usize = if cfg!(target_os = "ios") { 4 } else { 32 };
 
 #[derive(Default)]
 pub struct TextureCache {
@@ -2298,6 +2298,16 @@ impl TextureCache {
         if self.loose_bytes > LOOSE_PIXELS_BYTES {
             self.evict_loose();
         }
+    }
+
+    /// Forgets GPU slot assignments after the renderer has replaced those
+    /// slots with white. Failed downloads/decodes and in-flight work stay
+    /// cached; the next scene synchronization recreates visible textures.
+    pub fn trim_gpu(&mut self) {
+        self.entries.retain(|_, entry| entry.is_none());
+        self.composites.clear();
+        self.editable_gens.clear();
+        self.editable_composites.clear();
     }
 
     /// Releases decoded pixels no composite has pinned after a memory

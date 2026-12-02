@@ -341,7 +341,9 @@ impl Editor {
         let search_rect = ui
             .horizontal(|ui| {
                 ui.add_space(4.0);
-                let w = (ui.available_width() - 70.0).max(60.0);
+                // Room for an explicit Search button as well as Saved and
+                // Filters: phone IMEs do not all deliver an Enter key.
+                let w = (ui.available_width() - 102.0).max(48.0);
                 let (r, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
                 ui.painter().rect(r, 4.0, theme::PANEL_DARK, Stroke::new(1.0, if self.toolbox.ui.search_focused { theme::SELECT } else { theme::DIVIDER }), StrokeKind::Inside);
                 icon(ui.painter(), Rect::from_center_size(Pos2::new(r.min.x + 14.0, r.center().y), Vec2::splat(15.0)), "search", theme::TEXT_DIM);
@@ -353,8 +355,9 @@ impl Editor {
                     let (cat, q) = (self.toolbox.current_cat(), self.toolbox.st.query.clone());
                     self.toolbox.want_suggestions(cat.as_deref(), &q);
                 }
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     submit = Some(self.toolbox.st.query.clone());
+                    resp.surrender_focus();
                 }
                 if !self.toolbox.st.query.is_empty() {
                     let xr = Rect::from_center_size(Pos2::new(r.max.x - 13.0, r.center().y), Vec2::splat(18.0));
@@ -367,6 +370,9 @@ impl Editor {
                             cmds.push(Cmd::Back);
                         }
                     }
+                }
+                if icon_button(ui, "search", 32.0, false, "Search Creator Store").clicked() {
+                    submit = Some(self.toolbox.st.query.clone());
                 }
                 if icon_button(ui, "bookmark", 28.0, false, "Saved: your saved Creator Store items").clicked() {
                     cmds.push(Cmd::Url("https://create.roblox.com/store/saved".into()));

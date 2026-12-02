@@ -23,6 +23,14 @@ use crate::panels::{Home, Panels, Popped};
 use crate::studio_ui::{RibbonTab, RunType};
 
 const VERSION: u32 = 1;
+
+/// Phones use one full-size document/panel tab group rather than four tiny
+/// desktop dock panes. Kept as a function so layout loading and placement
+/// always make the same choice.
+pub fn phone_tabs() -> bool {
+    cfg!(target_os = "ios")
+}
+
 /// How often a changed layout is written while running (and on exit).
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
@@ -107,6 +115,9 @@ pub struct WindowGeom {
 #[serde(default)]
 pub struct Layout {
     pub version: u32,
+    /// iOS's full-screen tab layout was migrated once. Without this marker,
+    /// a desktop four-pane layout would be restored on every phone launch.
+    pub phone_tabs: Option<bool>,
     pub window: Option<WindowGeom>,
     pub dock: Option<DockState<SavedTab>>,
     /// Panels popped out into their own windows.
@@ -416,6 +427,7 @@ impl Saver {
     fn text(&self, dock: &DockState<Tab>, panels: &Panels, ed: &Editor) -> String {
         let layout = Layout {
             version: VERSION,
+            phone_tabs: Some(phone_tabs()),
             window: self.normal,
             dock: Some(saved_dock(dock)),
             popped: saved_popped(panels),

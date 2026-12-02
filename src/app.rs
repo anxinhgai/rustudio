@@ -500,6 +500,15 @@ pub fn default_dock() -> DockState<Tab> {
 }
 
 pub fn default_dock_for(choices: rustudio_core::rustudio_settings::BuiltinToolChoices) -> DockState<Tab> {
+    if crate::layout_store::phone_tabs() {
+        let mut tabs = vec![Tab::Viewport, Tab::Explorer, Tab::Properties, Tab::Output];
+        if choices.use_native(rustudio_core::rustudio_settings::BuiltinTool::Toolbox) {
+            tabs.push(Tab::Toolbox);
+        }
+        // Viewport is the first (active) tab. Every tool gets the whole
+        // phone content area when selected, instead of a narrow dock slice.
+        return DockState::new(tabs);
+    }
     let mut dock = DockState::new(vec![Tab::Viewport]);
     let none = HashMap::new();
     for t in [Tab::Explorer, Tab::Properties, Tab::Output] {
@@ -804,10 +813,14 @@ impl RustudioApp {
                     ed.ui.show_core_gui_saved = Some(ed.ui.show_core_gui);
                     ed.ui.show_core_gui = ed.harness.run.show_core_gui;
                 }
-                if let Some(d) = l.dock() {
-                    dock = d;
+                if !crate::layout_store::phone_tabs() || l.phone_tabs == Some(true) {
+                    if let Some(d) = l.dock() {
+                        dock = d;
+                    }
+                    panels = l.panels(&dock);
+                } else {
+                    log::info!("layout: migrated the desktop dock to full-screen iPhone tabs");
                 }
-                panels = l.panels(&dock);
             }
             layout = Some(crate::layout_store::Saver::new(saved.as_ref()));
             // (plugin widgets' restore state beside layout.json)
@@ -2727,7 +2740,7 @@ impl eframe::App for RustudioApp {
         }
         self.frame(ui);
         if first {
-            eprintln!(
+            log::info!(
                 "[startup] first frame built in {} ms, {} ms after the engine's start",
                 t0.elapsed().as_millis(),
                 rustudio_engine::runtime::process_start().elapsed().as_millis()

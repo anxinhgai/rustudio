@@ -222,9 +222,17 @@ fn fraction_ok(f: f32) -> f32 {
 }
 
 /// Docks `tab` in the main window: scripts in the centre group, everything
-/// else where it was last (`homes`) or where its `PLACEMENTS` row says;
-/// never in the 3D view's group.
+/// else where it was last (`homes`) or where its `PLACEMENTS` row says. On
+/// iPhone, tools are full-size tabs in the viewport's group instead.
 pub fn place(dock: &mut DockState<Tab>, tab: Tab, homes: &HashMap<String, Home>) {
+    if crate::layout_store::phone_tabs() && tab != Tab::Viewport {
+        let tree = dock.main_surface_mut();
+        if let Some(viewport) = node_of(tree, "viewport") {
+            tree.set_focused_node(viewport);
+        }
+        tree.push_to_focused_leaf(tab);
+        return;
+    }
     if let Some(Home::Topology(json)) = homes.get("__topology") {
         if let Ok(saved) = serde_json::from_str::<DockState<crate::layout_store::SavedTab>>(json) {
             let mut full = saved.filter_map_tabs(|t| t.to_tab());

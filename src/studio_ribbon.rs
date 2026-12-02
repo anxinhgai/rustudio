@@ -68,7 +68,12 @@ fn ribbon_icon_color(icon: &str) -> Color32 {
 /// A top-row icon button (Play, Pause, Stop, Notifications…).
 fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), sense);
+    let size = if cfg!(any(target_os = "android", target_os = "ios")) {
+        Vec2::new(36.0, 32.0)
+    } else {
+        Vec2::new(28.0, 24.0)
+    };
+    let (r, resp) = ui.allocate_exact_size(size, sense);
     if enabled && resp.hovered() {
         ui.painter().rect_filled(r, 3.0, theme::HOVER_BG);
     }
@@ -348,7 +353,9 @@ impl Editor {
             self.plugins_tab_hidden();
         }
         let a = &mut act;
-        ui.horizontal(|ui| {
+        let narrow = ui.available_width() < 1100.0;
+        let mut body = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
             match self.ui.tab {
                 RibbonTab::Home => {
@@ -476,7 +483,19 @@ impl Editor {
                 // Plugins Folder are in the Plugins menu): src/plugin_host/ui_ribbon.rs.
                 RibbonTab::Plugins => self.plugins_ribbon(ui),
             }
-        });
+            });
+        };
+        if narrow {
+            // A long ribbon used to be clipped at the right edge on a phone.
+            // Keep every action, in the same order, behind horizontal panning.
+            egui::ScrollArea::horizontal()
+                .id_salt("compact_ribbon_body")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, true])
+                .show(ui, |ui| body(ui));
+        } else {
+            body(ui);
+        }
         self.ribbon_color_popup(&ctx);
         if let Some(a) = act {
             self.ui_action(&ctx, &a);

@@ -108,6 +108,9 @@ pub struct Game {
     pub effects: rustudio_render::effects::Effects,
     /// Loaded MeshPart / SpecialMesh geometry.
     pub meshes: rustudio_core::assets::MeshCache,
+    /// New mesh uploads admitted in this render pass on a phone. Reset by
+    /// `poll_assets`; texture uploads have their own byte/time budget.
+    pub(crate) mesh_uploads: u8,
     pub textures: rustudio_core::assets::TextureCache,
     /// Clothing-template box meshes by body part name.
     pub clothing_meshes: std::collections::HashMap<String, u32>,
@@ -247,7 +250,21 @@ impl Game {
     /// return values are downloaded bytes and unpinned decoded pixels made
     /// reclaimable (shared copies may still be in use elsewhere).
     pub fn release_memory(&mut self) -> (usize, usize) {
-        (self.assets.trim_memory(), self.textures.trim_memory())
+        let released = (self.assets.trim_memory(), self.textures.trim_memory());
+        // Decoded/download byte trimming alone leaves the largest cache on a
+        // complex place untouched: GPU textures. Keep slot indices valid and
+        // white, then regenerate visible ones over subsequent budgeted frames.
+        let gpu_bytes = self.renderer.as_mut().map_or(0, |renderer| renderer.release_cached_textures());
+        if gpu_bytes > 0 {
+            self.textures.trim_gpu();
+            self.asset_gen = self.asset_gen.wrapping_add(1);
+            // Asset regeneration alone only revisits parts already waiting.
+            // A full scene sync is what re-requests textures on settled parts.
+            self.scene.doc_id = 0;
+            self.vf_scene.doc_id = 0;
+            log::warn!("memory: released {} MiB of cached part textures; visible textures will reload", gpu_bytes >> 20);
+        }
+        released
     }
 
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
@@ -265,7 +282,7 @@ impl Game {
             // (a phone shows black until the first frame: logcat
             // `RustStdoutStderr` tells how long the renderer took of it)
             if cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some() {
-                eprintln!("[startup] renderer built in {} ms", t0.elapsed().as_millis());
+                log::info!("[startup] renderer built in {} ms", t0.elapsed().as_millis());
             }
             r
         });
@@ -323,6 +340,7 @@ impl Game {
             highlight_index: None,
             effects: Default::default(),
             meshes: Default::default(),
+            mesh_uploads: 0,
             textures: Default::default(),
             clothing_meshes: Default::default(),
             vf_scene: Scene::viewport_frames(),
@@ -558,6 +576,7 @@ impl GameHost for () {}
 
 impl Game {
     pub fn poll_assets(&mut self) {
+        self.mesh_uploads = 0;
         for (err, m) in rustudio_core::studio_content::take_messages() {
             if err { self.error(m) } else { self.info(m) }
         }

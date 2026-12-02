@@ -11,7 +11,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_LOAD_TRACE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("RUSTUDIO_LOAD_TRACE")
+            .map(|v| v != "0")
+            .unwrap_or(cfg!(any(target_os = "android", target_os = "ios")))
+    })
 }
 
 fn epoch() -> f64 {
@@ -41,8 +45,8 @@ pub fn init() {
 pub fn mark(what: &str) {
     if on() {
         match resident_mb() {
-            Some(mb) => eprintln!("LOADTRACE {:8.3} {what} [rss {mb} MB]", epoch() - t0()),
-            None => eprintln!("LOADTRACE {:8.3} {what}", epoch() - t0()),
+            Some(mb) => log::info!("LOADTRACE {:8.3} {what} [rss {mb} MB]", epoch() - t0()),
+            None => log::info!("LOADTRACE {:8.3} {what}", epoch() - t0()),
         }
     }
     if startup_trace() {
@@ -50,12 +54,12 @@ pub fn mark(what: &str) {
     }
 }
 
-/// Android (logcat `RustStdoutStderr`), or RUSTUDIO_STARTUP_TRACE: the
-/// `[startup]` lines (the renderer, the pipelines, the first frame, and
-/// Play's start below) without the full trace.
+/// A phone (persistent diagnostics, logcat on Android), or
+/// RUSTUDIO_STARTUP_TRACE: the `[startup]` lines (the renderer, the
+/// pipelines, the first frame, and Play's start below) without opt-in.
 pub fn startup_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "android") || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
+    *ON.get_or_init(|| cfg!(any(target_os = "android", target_os = "ios")) || std::env::var_os("RUSTUDIO_STARTUP_TRACE").is_some())
 }
 
 /// Play's start under way: when it was asked, when the last step ended,
@@ -126,7 +130,7 @@ fn play_step(what: &str) {
     if step == "DataModels running" {
         let total = now.duration_since(*t0).as_millis();
         let list: Vec<String> = steps.iter().map(|(s, ms)| format!("{s} {ms}")).collect();
-        eprintln!("[startup] Play started in {total} ms: {}{}", list.join(", "), compile_summary());
+        log::info!("[startup] Play started in {total} ms: {}{}", list.join(", "), compile_summary());
         *g = None;
     }
 }
@@ -146,7 +150,7 @@ pub fn play_frame() {
     PLAY_LATER_DONE.store(true, Ordering::Relaxed);
     let summary = compile_summary();
     if !summary.is_empty() {
-        eprintln!("[startup] 8 s into Play{summary}");
+        log::info!("[startup] 8 s into Play{summary}");
     }
 }
 
@@ -196,9 +200,27 @@ pub fn assets(meshes: usize, textures_pending: usize, textures: usize) {
 /// VmRSS), for the trace: what a step cost in memory, which on a phone is
 /// what decides whether the system ends the app.
 pub fn resident_mb() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
-    line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
+    #[cfg(target_os = "ios")]
+    unsafe {
+        let mut info: libc::mach_task_basic_info = std::mem::zeroed();
+        let mut count = (std::mem::size_of::<libc::mach_task_basic_info>()
+            / std::mem::size_of::<libc::natural_t>()) as libc::mach_msg_type_number_t;
+        #[allow(deprecated)]
+        let task = libc::mach_task_self();
+        let result = libc::task_info(
+            task,
+            libc::MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        );
+        return (result == libc::KERN_SUCCESS).then_some(info.resident_size / (1024 * 1024));
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / 1024)
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,26 @@ pub fn path() -> Option<&'static Path> {
     SESSION.get().map(|session| session.path.as_path())
 }
 
+/// Newest diagnostic sessions first, including the current one. iOS exports
+/// these after a restart: the session that was killed cannot export itself.
+pub fn recent(limit: usize) -> Vec<PathBuf> {
+    let mut logs: Vec<PathBuf> = fs::read_dir(dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rustudio-") && name.ends_with(".log"))
+        })
+        .collect();
+    logs.sort();
+    logs.reverse();
+    logs.truncate(limit);
+    logs
+}
+
 pub fn open_folder() -> io::Result<()> {
     let dir = dir();
     fs::create_dir_all(&dir)?;

@@ -635,7 +635,7 @@ impl Game {
             // on a phone). The cost: a walking character's voxel shade
             // stays where the last rebuild put it until a door, a car or
             // an edit moves the grid on.
-            if cfg!(target_os = "android") && self.is_playing() {
+            if cfg!(any(target_os = "android", target_os = "ios")) && self.is_playing() {
                 let occ_voxel = rustudio_render::lightocc::voxel_size(rustudio_render::lighting::soft_style(&self.doc));
                 if self.moves_matter(&changes.moved, rustudio_render::lightgrid::VOXEL) {
                     self.lighting.lightgrid_moves = true;
@@ -668,10 +668,11 @@ impl Game {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|p| p.to_path_buf());
-        let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, .. } = self;
+        let Game { scene, assets, render_state, renderer, meshes, textures, clothing_meshes, draw_cache, asset_gen, .. } = self;
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
+        let mut mesh_uploads = self.mesh_uploads;
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
@@ -845,11 +846,32 @@ impl Game {
                 let shown = rustudio_engine::runtime::editable::shown_mesh(sp.r);
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
                 rustudio_engine::runtime::editable::live_user(mesh_id, sp.r);
-                let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
-                    meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p, n, u, c, planes, lods| {
-                        renderer.add_mesh_lods(&device, p, n, u, c, planes, lods)
-                    })
-                });
+                let cached = meshes.loaded(mesh_id).is_some();
+                // Decoding thousands of MeshParts in one UI frame leaves a
+                // phone with no frame in which to release staging memory.
+                // Two new meshes per pass bounds that peak; cached and live
+                // editable meshes are never held back. Fixed-step captures
+                // retain their deterministic, unthrottled behavior.
+                let defer_mesh = !cached
+                    && mesh_uploads >= 2
+                    && cfg!(any(target_os = "android", target_os = "ios"))
+                    && !rustudio_core::sim_clock::on();
+                let got = if defer_mesh {
+                    // A mesh-only wait otherwise has no download/decode event
+                    // to wake it. Regenerate the waiting set next frame.
+                    *asset_gen = asset_gen.wrapping_add(1);
+                    None
+                } else {
+                    let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
+                        meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p, n, u, c, planes, lods| {
+                            renderer.add_mesh_lods(&device, p, n, u, c, planes, lods)
+                        })
+                    });
+                    if !cached && got.is_some() {
+                        mesh_uploads = mesh_uploads.saturating_add(1);
+                    }
+                    got
+                };
                 drop(sd);
                 if let Some(m) = got {
                     waiting = false;
@@ -1877,6 +1899,7 @@ impl Game {
         for msg in msgs {
             self.warn(msg);
         }
+        self.mesh_uploads = mesh_uploads;
     }
 
     /// Meshes Workspace.Terrain's voxels (SmoothGrid): the solid surface by
