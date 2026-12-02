@@ -146,7 +146,7 @@ impl QuicTarget {
             .ok_or_else(|| NetError::JoinScript("no relay targets".into()))
     }
 
-    pub fn token(&self) -> [u8; 16] {
+    pub fn token(&self) -> Option<[u8; 16]> {
         self.token
     }
 

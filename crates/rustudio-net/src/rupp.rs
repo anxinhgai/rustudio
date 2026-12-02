@@ -101,20 +101,21 @@ pub fn parse_header(d: &[u8]) -> Option<(usize, Option<(u8, [u8; 16])>)> {
 /// WebSocket↔UDP driver on `wasm32`.
 pub struct RuppFramer {
     rcc: (Ipv4Addr, u16),
-    state: TokenState,
+    /// `None` is a direct RCC dial: no relay header in either direction.
+    state: Option<TokenState>,
     pub datagrams_in: u64,
     pub datagrams_out: u64,
     pub token_switches: u64,
 }
 
 impl RuppFramer {
-    pub fn new(rcc: (Ipv4Addr, u16), join_token: [u8; 16]) -> Self {
+    pub fn new(rcc: (Ipv4Addr, u16), join_token: impl Into<Option<[u8; 16]>>) -> Self {
         Self {
             rcc,
-            state: TokenState {
+            state: join_token.into().map(|token| TokenState {
                 kind: TOKEN_TYPE_JOIN,
-                token: join_token,
-            },
+                token,
+            }),
             datagrams_in: 0,
             datagrams_out: 0,
             token_switches: 0,
@@ -123,7 +124,7 @@ impl RuppFramer {
 
     /// Prepend the current RUPP client->relay header to a raw QUIC datagram.
     pub fn wrap(&mut self, quic_datagram: &[u8]) -> Vec<u8> {
-        let hdr = client_header(self.state.kind, &self.state.token, self.rcc);
+        let hdr = self.state.as_ref().map_or_else(Vec::new, |state| client_header(state.kind, &state.token, self.rcc));
         let mut buf = Vec::with_capacity(hdr.len() + quic_datagram.len());
         buf.extend_from_slice(&hdr);
         buf.extend_from_slice(quic_datagram);
@@ -133,11 +134,18 @@ impl RuppFramer {
 
     /// Strip a relay->client RUPP header, updating the rotating TT token if present.
     pub fn unwrap<'a>(&mut self, wire: &'a [u8]) -> Option<&'a [u8]> {
+        let Some(state) = self.state.as_mut() else {
+            if wire.is_empty() {
+                return None;
+            }
+            self.datagrams_in += 1;
+            return Some(wire);
+        };
         let (hl, tok) = parse_header(wire)?;
         if let Some((kind, token)) = tok {
-            if self.state.kind != kind || self.state.token != token {
-                self.state.kind = kind;
-                self.state.token = token;
+            if state.kind != kind || state.token != token {
+                state.kind = kind;
+                state.token = token;
                 self.token_switches += 1;
             }
         }
@@ -296,5 +304,13 @@ mod tests {
         let mut s = vec![1, 0, 0, 23, 1, 17, 2];
         s.extend_from_slice(&[9u8; 16]);
         assert_eq!(parse_header(&s).unwrap(), (23, Some((2, [9u8; 16]))));
+    }
+
+    #[test]
+    fn direct_framer_never_adds_or_removes_a_relay_header() {
+        let mut framer = RuppFramer::new((Ipv4Addr::LOCALHOST, 53640), None);
+        assert_eq!(framer.wrap(b"quic"), b"quic");
+        assert_eq!(framer.unwrap(b"reply"), Some(&b"reply"[..]));
+        assert_eq!((framer.datagrams_out, framer.datagrams_in), (1, 1));
     }
 }
