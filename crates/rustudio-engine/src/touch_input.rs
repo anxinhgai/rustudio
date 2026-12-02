@@ -810,7 +810,7 @@ thread_local! {
 /// `InputObject.Position` and `AbsolutePosition` use: points from the
 /// view's top-left, below the top inset), as Roblox's client reports
 /// them. Written each frame by the viewport (`Editor::keyboard_pan`) on
-/// Android while a game TextBox is typed into; `None` otherwise.
+/// a phone while a game TextBox is typed into; `None` otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoftKeyboard {
     /// Its top-left corner.

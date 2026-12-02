@@ -1610,8 +1610,10 @@ pub(crate) struct Slab {
     free: std::sync::Mutex<[Vec<(u64, u64)>; 2]>,
 }
 
-const SLAB_VERTEX_BYTES: u64 = 32 << 20;
-const SLAB_INDEX_BYTES: u64 = 16 << 20;
+// Small slabs avoid reserving a fresh 48 MiB pair for the last few meshes
+// of a phone place. Oversized meshes still use their own exact-size buffers.
+const SLAB_VERTEX_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 8 << 20 } else { 32 << 20 };
+const SLAB_INDEX_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 4 << 20 } else { 16 << 20 };
 
 impl Slab {
     fn take(&self, which: usize, len: u64) -> Option<u64> {

@@ -5073,7 +5073,7 @@ fn enum_item(lua: &Lua, en: &str, item: &str) -> mlua::Result<Value> {
 /// Client device and engine state the default player scripts read: a
 /// desktop with keyboard and mouse, no touch, gamepad or VR (Studio's
 /// Play); the simulated device's input (Device Simulator); or a touch
-/// screen (Android, `touch_input::game_touch`) with touch and no mouse or
+/// screen (a phone, `touch_input::game_touch`) with touch and no mouse or
 /// keyboard, PreferredInput Touch, and the device's accelerometer and
 /// gyroscope (the PlayerModule then shows its own thumbstick and jump
 /// button: src/play_game.rs "Fingers in Play") — a real touch screen is a

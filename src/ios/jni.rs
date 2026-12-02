@@ -82,7 +82,7 @@ pub fn take_url_error() -> Option<String> {
 /// native counterpart of `ViewportCommand::IMEAllowed(false)`: sending both
 /// avoids a keyboard left visible when a field already surrendered focus.
 pub fn hide_keyboard() {
-    run_on_main(|| {
+    run_on_main(Box::new(|| {
         unsafe {
             let app: *mut AnyObject = msg_send![cls(c"UIApplication"), sharedApplication];
             if app.is_null() {
@@ -93,7 +93,7 @@ pub fn hide_keyboard() {
                 let _: Bool = msg_send![window, endEditing: true];
             }
         }
-    });
+    }));
 }
 
 /// Installs the keyboard and memory-warning observers. Safe to call once at start.
