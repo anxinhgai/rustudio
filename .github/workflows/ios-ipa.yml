@@ -64,6 +64,9 @@ jobs:
 
       - name: Build and package IPA
         run: |
+          # Actions prepends -e; disable it so the failing compiler's log can
+          # be copied into Checks before this step returns its exit status.
+          set +e
           set -uo pipefail
           log="$RUNNER_TEMP/ios-build.log"
           bash tools/ios/build-ipa.sh --release 2>&1 | tee "$log"
