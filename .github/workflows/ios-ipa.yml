@@ -8,7 +8,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # The rolling prerelease makes the finished IPA downloadable without
+  # requiring access to the Actions artifact API.
+  contents: write
 
 concurrency:
   group: ios-ipa-${{ github.ref }}
@@ -64,6 +66,24 @@ jobs:
           test -f "$app/api-dump.json"
           test -d "$app/plugins"
           plutil -lint "$app/Info.plist"
+          test "$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconFiles.0 raw "$app/Info.plist")" = AppIcon60x60
+          test -d "$app/LaunchScreen.storyboardc"
+
+          check_icon() {
+            local name="$1"
+            local expected="$2"
+            local width height
+            width=$(sips -g pixelWidth "$app/$name" | awk '/pixelWidth/ { print $2 }')
+            height=$(sips -g pixelHeight "$app/$name" | awk '/pixelHeight/ { print $2 }')
+            test "$width" = "$expected"
+            test "$height" = "$expected"
+          }
+          check_icon 'AppIcon60x60@2x.png' 120
+          check_icon 'AppIcon60x60@3x.png' 180
+          check_icon 'AppIcon76x76.png' 76
+          check_icon 'AppIcon76x76@2x.png' 152
+          check_icon 'AppIcon83.5x83.5@2x.png' 167
+
           lipo -info "$binary"
           lipo -info "$binary" | grep -q arm64
           codesign --verify --strict --verbose=2 "$app"
@@ -76,3 +96,29 @@ jobs:
           path: target/ios/RusTudio-*-ios.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish rolling prerelease
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ipa=$(find target/ios -maxdepth 1 -name 'RusTudio-*-ios.ipa' -print -quit)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          tag="ios-$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')"
+          checksum=$(shasum -a 256 "$ipa" | awk '{ print $1 }')
+          notes="Verified macOS arm64 build; ad-hoc signed for TrollStore/roothide."$'\n\n'
+          notes+="Commit: $GITHUB_SHA"$'\n'
+          notes+="SHA-256: $checksum"$'\n'
+          notes+="Actions run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$ipa" --clobber
+            gh release edit "$tag" --notes "$notes"
+          else
+            gh release create "$tag" "$ipa" \
+              --target "$GITHUB_SHA" \
+              --title "RusTudio $version iOS arm64" \
+              --notes "$notes" \
+              --prerelease
+          fi
