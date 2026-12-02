@@ -40,6 +40,9 @@ jobs:
 
   build:
     name: Build arm64 IPA
+    # A green package step alone is not a validated build: don't publish an
+    # IPA while account tests or the desktop workspace check are failing.
+    needs: check
     runs-on: macos-15
     timeout-minutes: 180
 
