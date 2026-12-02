@@ -25,6 +25,8 @@ use egui_wgpu::wgpu;
 struct Cache {
     cache: wgpu::PipelineCache,
     path: PathBuf,
+    /// Bytes in the blob this process started with.
+    primed: usize,
     /// Pipelines made ([`current`] calls) when the blob was last written,
     /// and its length then.
     saved: Mutex<(u64, usize)>,
@@ -89,8 +91,29 @@ pub fn init(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: PathBuf) {
         if rustudio_core::load_trace::startup_trace() {
             eprintln!("[startup] pipeline cache {}", if primed > 0 { format!("primed with {} KB", primed / 1024) } else { "empty (first run on this driver)".to_string() });
         }
-        Some(Cache { cache, path, saved: Mutex::new((0, primed)) })
+        Some(Cache { cache, path, primed, saved: Mutex::new((0, primed)) })
     });
+}
+
+/// One line on this driver's cache for the mobile GPU settings panel.
+pub fn summary() -> String {
+    match CACHE.get() {
+        None => "Pipeline cache: not started".to_string(),
+        Some(None) if std::env::var_os("RUSTUDIO_NO_PIPELINE_CACHE").is_some() => {
+            "Pipeline cache: off (RUSTUDIO_NO_PIPELINE_CACHE)".to_string()
+        }
+        Some(None) => "Pipeline cache: none on this backend (Vulkan keeps one)".to_string(),
+        Some(Some(c)) => {
+            let on_disk = c.saved.lock().map(|s| s.1).unwrap_or(0);
+            format!(
+                "Pipeline cache: {} at start; {} cached pipeline(s) this run; {} KB on disk ({}).",
+                if c.primed > 0 { format!("{} KB from the last run", c.primed / 1024) } else { "empty, the first run on this driver".to_string() },
+                MADE.load(Ordering::Relaxed),
+                on_disk / 1024,
+                c.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+            )
+        }
+    }
 }
 
 /// The cache for a pipeline descriptor's `cache` field (None before

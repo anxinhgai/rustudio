@@ -123,17 +123,14 @@ fn gpu_driver_section(ui: &mut egui::Ui) {
     }
 }
 
-/// Android: the shaders are compiled on this device (nothing comes
-/// precompiled), what the startup warm-up and the driver's caches did
-/// this run, and the switch that has the next start compile everything
-/// afresh (src/android/shader_cache.rs).
+/// Mobile: the shaders are compiled on this device, what the driver's
+/// cache did this run, and the switch that rebuilds it at the next start.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn shader_section(ui: &mut egui::Ui) {
     use crate::android::shader_cache;
     ui.separator();
     ui.label(RichText::new("Shaders").strong());
-    ui.small(RichText::new("Every shader is compiled on this phone by its driver: at the start, on a worker thread (the warm-up), and at a pass's first use. Nothing comes precompiled from a desktop; the driver's caches below are this phone's own, kept between runs.").weak());
-    ui.small(rustudio_render::render::shader_warmup_summary().unwrap_or_else(|| "Shader warm-up: off this run (RUSTUDIO_SHADER_WARMUP=0, or an OpenGL adapter).".to_string()));
+    ui.small(RichText::new("Every shader is compiled on this phone by its driver at a pass's first use. Nothing comes precompiled from a desktop; the driver's caches below are this phone's own, kept between runs.").weak());
     ui.small(rustudio_render::pipeline_cache::summary());
     if let Some(note) = shader_cache::note() {
         ui.small(note);
